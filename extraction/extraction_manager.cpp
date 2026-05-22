@@ -681,6 +681,54 @@ bool ExtractionManager::extract_static_rt_semantics(
         reshade::api::device* dev,
         pipeline::CommandListState* state,
         ffxiv::GroupId resolved) {
+    // v0.16.17 — draw-side diagnostic capture. Mirrors mv_diagnostic_.
+    // For the first kDrawDiagnosticCapPerGroup matched draws of each
+    // group, snapshot the full MRT inventory so we can inspect via
+    // /api/v1/diagnostics/draw-bindings what's actually bound where.
+    // This is how we identify, for example, that "DecalNormals slot=1"
+    // is actually a BGRA8 color buffer rather than the canonical
+    // decal-normals RGBA16 the semantic name promises.
+    draw_diag_total_attempts_.fetch_add(1, std::memory_order_relaxed);
+    {
+        std::lock_guard lock(mutex_);
+        const auto gidx = static_cast<std::size_t>(resolved);
+        if (gidx < draw_diag_per_group_count_.size() &&
+            draw_diag_per_group_count_[gidx] < kDrawDiagnosticCapPerGroup) {
+            DrawDiagnosticEntry entry;
+            entry.draw_seq   = draw_diag_seq_.fetch_add(1, std::memory_order_relaxed);
+            entry.frame      = frame_index_.load(std::memory_order_relaxed);
+            entry.ps_hash    = state->active_ps_hash;
+            entry.group_name = ffxiv::group_name(resolved);
+            for (uint32_t i = 0; i < state->render_target_count &&
+                                  i < state->render_targets.size(); ++i) {
+                const auto rtv = state->render_targets[i];
+                if (rtv.handle == 0) continue;
+                const auto rh = dev->get_resource_from_view(rtv);
+                if (rh.handle == 0) continue;
+                const auto rd = dev->get_resource_desc(rh);
+                if (rd.type != reshade::api::resource_type::texture_2d) continue;
+                DrawRtBinding b;
+                b.slot        = i;
+                b.format      = static_cast<uint32_t>(rd.texture.format);
+                b.width       = rd.texture.width;
+                b.height      = rd.texture.height;
+                // FNV-1a on the raw handles for a stable, ASLR-independent
+                // identifier in the API output.
+                auto h64 = [](uint64_t v) {
+                    uint64_t h = 0xcbf29ce484222325ULL;
+                    for (int s = 0; s < 8; ++s) { h ^= (v >> (s * 8)) & 0xff; h *= 0x100000001b3ULL; }
+                    return h;
+                };
+                b.resource_id = h64(rh.handle);
+                b.view_id     = h64(rtv.handle);
+                entry.rts.push_back(b);
+            }
+            draw_diag_entries_.push_back(std::move(entry));
+            ++draw_diag_per_group_count_[gidx];
+            draw_diag_total_captured_.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+
     // v0.16.15 shape-discovery observation. Only runs while the discoverer
     // has an unpromoted RT hint for this group (post-promotion the call is
     // a quick early-exit inside the discoverer).
@@ -1045,6 +1093,24 @@ void ExtractionManager::mv_diagnostic_reset() {
     mv_diag_total_attempts_.store(0, std::memory_order_relaxed);
     mv_diag_total_captured_.store(0, std::memory_order_relaxed);
     mv_diag_seq_.store(0, std::memory_order_relaxed);
+}
+
+ExtractionManager::DrawDiagnostic ExtractionManager::draw_diagnostic() const {
+    DrawDiagnostic out;
+    out.total_attempts = draw_diag_total_attempts_.load(std::memory_order_relaxed);
+    out.total_captured = draw_diag_total_captured_.load(std::memory_order_relaxed);
+    std::lock_guard lock(mutex_);
+    out.entries = draw_diag_entries_;
+    return out;
+}
+
+void ExtractionManager::draw_diagnostic_reset() {
+    std::lock_guard lock(mutex_);
+    draw_diag_entries_.clear();
+    draw_diag_per_group_count_.fill(0);
+    draw_diag_total_attempts_.store(0, std::memory_order_relaxed);
+    draw_diag_total_captured_.store(0, std::memory_order_relaxed);
+    draw_diag_seq_.store(0, std::memory_order_relaxed);
 }
 
 ExtractionManager& extraction_manager() {

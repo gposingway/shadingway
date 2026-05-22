@@ -1601,6 +1601,49 @@ InstrumentationServer::InstrumentationServer(InstrumentationSettings settings)
         send_json(res, {{"ok", true}});
     });
 
+    // GET /api/v1/diagnostics/draw-bindings — per-group MRT inventory
+    // captured during the first N matched draws of each pixel-shader
+    // group. Use to identify the actual MRT slot of each canonical
+    // engine buffer (NORMALS/MATERIAL/DECALS/DECALS_WATER) and re-tune
+    // hints if the discovery promoted to a stale slot.
+    svr.Get("/api/v1/diagnostics/draw-bindings",
+            [](const httplib::Request&, httplib::Response& res) {
+        const auto d = extraction::extraction_manager().draw_diagnostic();
+        nlohmann::json arr = nlohmann::json::array();
+        for (const auto& e : d.entries) {
+            nlohmann::json rts = nlohmann::json::array();
+            for (const auto& b : e.rts) {
+                rts.push_back({
+                    {"slot",        b.slot},
+                    {"format",      b.format},
+                    {"width",       b.width},
+                    {"height",      b.height},
+                    {"resource_id", b.resource_id},
+                    {"view_id",     b.view_id},
+                });
+            }
+            arr.push_back({
+                {"draw_seq",   e.draw_seq},
+                {"frame",      e.frame},
+                {"ps_hash",    e.ps_hash},
+                {"group_name", e.group_name},
+                {"rts",        rts},
+            });
+        }
+        send_json(res, {
+            {"entries",        arr},
+            {"total_attempts", d.total_attempts},
+            {"total_captured", d.total_captured},
+            {"cap_per_group",  extraction::ExtractionManager::kDrawDiagnosticCapPerGroup},
+        });
+    });
+
+    svr.Post("/api/v1/diagnostics/draw-bindings/reset",
+             [](const httplib::Request&, httplib::Response& res) {
+        extraction::extraction_manager().draw_diagnostic_reset();
+        send_json(res, {{"ok", true}});
+    });
+
     // ----- v0.15: constant discovery + extraction -----
 
     // GET /api/v1/constants/discovered — list promoted (actively exposed)

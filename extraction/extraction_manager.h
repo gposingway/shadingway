@@ -177,6 +177,37 @@ public:
         uint64_t                         total_captured = 0;
         std::vector<MvDiagnosticEntry>   entries;
     };
+
+    // v0.16.17 — draw-side diagnostic, mirrors the MV one. For each
+    // non-MV group classified at draw time, captures up to N snapshots of
+    // the full MRT inventory (every non-null state->render_targets slot's
+    // underlying resource format + dimensions). Used to identify which
+    // MRT slot actually carries the canonical data the semantic name
+    // promises (e.g. "is DECALS at slot 1 or somewhere else?"). Exposed
+    // at /api/v1/diagnostics/draw-bindings.
+    struct DrawRtBinding {
+        uint32_t              slot        = 0;
+        uint32_t              format      = 0;
+        uint32_t              width       = 0;
+        uint32_t              height      = 0;
+        uint64_t              resource_id = 0;
+        uint64_t              view_id     = 0;
+    };
+    struct DrawDiagnosticEntry {
+        uint64_t                       draw_seq = 0;
+        uint64_t                       frame    = 0;
+        uint32_t                       ps_hash  = 0;
+        std::string                    group_name;
+        std::vector<DrawRtBinding>     rts;
+    };
+    struct DrawDiagnostic {
+        uint64_t                            total_attempts = 0;
+        uint64_t                            total_captured = 0;
+        std::vector<DrawDiagnosticEntry>    entries;
+    };
+    static constexpr std::size_t kDrawDiagnosticCapPerGroup = 5;
+    DrawDiagnostic draw_diagnostic() const;
+    void           draw_diagnostic_reset();
     static constexpr std::size_t        kMvDiagnosticCap = 5;
     MvDiagnostic mv_diagnostic() const;
     void         mv_diagnostic_reset();
@@ -255,6 +286,20 @@ private:
     std::atomic<uint64_t>          mv_diag_total_captured_{0};
     std::atomic<uint64_t>          mv_diag_seq_{0};
     std::vector<MvDiagnosticEntry> mv_diag_entries_;
+
+    // v0.16.17 — draw-side diagnostic, per-group capped at
+    // kDrawDiagnosticCapPerGroup. Captures the FIRST N MRT inventories
+    // observed for each classified pixel-shader group so the actual
+    // layout (which MRT slot has which format) can be inspected after
+    // the fact via the HTTP API.
+    std::atomic<uint64_t>             draw_diag_total_attempts_{0};
+    std::atomic<uint64_t>             draw_diag_total_captured_{0};
+    std::atomic<uint64_t>             draw_diag_seq_{0};
+    std::vector<DrawDiagnosticEntry>  draw_diag_entries_;
+    // Per-group capture counter so we cap captures evenly across groups
+    // (not "first 5 of whatever fires first").
+    std::array<uint32_t, static_cast<std::size_t>(ffxiv::GroupId::Count)>
+                                      draw_diag_per_group_count_{};
 };
 
 ExtractionManager& extraction_manager();
