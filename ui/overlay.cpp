@@ -40,6 +40,7 @@
 #include "../core/boot_sequencer.h"
 #include "../core/discovery_cache.h"
 #include "../core/logging.h"
+#include "../core/rendering_steady.h"
 #include "../core/safe_call.h"
 #include "../extraction/constant_extraction.h"
 #include "../extraction/extraction_manager.h"
@@ -66,7 +67,7 @@ namespace shadingway::ui {
 
 namespace {
 
-constexpr const char* kAddonVersionString = "0.16.18.0";
+constexpr const char* kAddonVersionString = "0.17.0.0";
 
 const ImVec4 kDimText    = ImVec4(0.65f, 0.65f, 0.65f, 1.0f);
 const ImVec4 kAccent     = ImVec4(0.55f, 0.80f, 1.00f, 1.0f);
@@ -629,6 +630,35 @@ void on_overlay(reshade::api::effect_runtime* /*runtime*/) {
         ImGui::Separator();
     }
 
+    if (ImGui::CollapsingHeader("Rendering steady (pause watchdog)")) {
+        const auto rs = core::rendering_steady().snapshot();
+        ImGui::Text("State: ");
+        ImGui::SameLine();
+        if (rs.steady) ImGui::TextColored(kGreen, "STEADY");
+        else           ImGui::TextColored(kAmber, "RECOVERING");
+        ImGui::SameLine();
+        ImGui::TextColored(kDimText,
+            "  consecutive_frames=%llu/%d  pause_count_total=%llu",
+            static_cast<unsigned long long>(rs.consecutive_steady_frames),
+            core::RenderingSteady::kRecoveryFramesRequired,
+            static_cast<unsigned long long>(rs.pause_count_total));
+        ImGui::TextColored(kDimText,
+            "last_frame_delta=%.2f ms (threshold %.0f ms)  pipelines_in_surge_window=%llu/%llu  frame=%llu",
+            rs.last_frame_delta_ms,
+            core::RenderingSteady::kPauseThresholdMs,
+            static_cast<unsigned long long>(rs.pipelines_in_surge_window),
+            static_cast<unsigned long long>(core::RenderingSteady::kPipelineSurgeThreshold),
+            static_cast<unsigned long long>(rs.frame_index));
+        if (!rs.last_pause_reason.empty()) {
+            ImGui::TextColored(kDimText, "last pause: %s (frame %llu)",
+                              rs.last_pause_reason.c_str(),
+                              static_cast<unsigned long long>(rs.last_pause_frame));
+        }
+        ImGui::TextColored(kDimText,
+            "UI Bypass gates on this. Goes false on long deltas, runtime/device "
+            "recreation, or pipeline surges; recovers after %d consecutive normal frames.",
+            core::RenderingSteady::kRecoveryFramesRequired);
+    }
     if (ImGui::CollapsingHeader("Extraction layouts (shape discovery)")) {
         ImGui::TextColored(kDimText,
             "Per-semantic descriptor layout. Hardcoded rows ship as initial guesses; "

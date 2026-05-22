@@ -17,6 +17,7 @@
 #include "core/addon_state.h"
 #include "core/app_info.h"
 #include "core/boot_sequencer.h"
+#include "core/rendering_steady.h"
 #include "core/diagnostics_worker.h"
 #include "core/discovery_cache.h"
 #include "core/instrumentation_server.h"
@@ -80,7 +81,12 @@ void ensure_workers_stopped() {
 // --- ReShade event handlers ---
 
 void on_init_device(reshade::api::device* device) {
-    g_device_refcount.fetch_add(1, std::memory_order_acq_rel);
+    const auto prev = g_device_refcount.fetch_add(1, std::memory_order_acq_rel);
+    if (prev > 0) {
+        // Second+ init = a recreation. Mark the render loop as unsteady
+        // until presents resume and we accumulate enough quiet frames.
+        core::rendering_steady().note_device_recreated();
+    }
     ensure_workers_started();
     core::boot_sequencer().note_device_ready();
     // Bootstrapping → Discovering on first device-init. No-op on subsequent
@@ -192,6 +198,13 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD fdwReason, LPVOID /*lpReserved*/) {
         // circuit their discovery/analysis machinery once the steady-state
         // hash set + extraction targets are confirmed.
         core::activity_controller().initialize();
+
+        // RenderingSteady: sliding-window watchdog for transient render
+        // discontinuities (pauses, alt-tab, runtime/device recreation,
+        // pipeline surge). UI Bypass and any other code that risks SEH
+        // during a render-loop transition consults is_steady() before
+        // touching ReShade state.
+        core::rendering_steady().initialize();
 
         // Run cheap, synchronous detectors here (Win32 file IO only, no thread
         // creation, no LoadLibrary) so /status and /info have real data

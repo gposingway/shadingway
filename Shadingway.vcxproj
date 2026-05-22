@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <Project DefaultTargets="Build" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
   <PropertyGroup>
-    <Version>0.16.18.0</Version>
+    <Version>0.17.0.0</Version>
   </PropertyGroup>
   <PropertyGroup>
     <TargetName>shadingway</TargetName>
@@ -185,6 +185,7 @@
     <ClInclude Include="core\activity_controller.h" />
     <ClInclude Include="core\boot_sequencer.h" />
     <ClInclude Include="core\discovery_cache.h" />
+    <ClInclude Include="core\rendering_steady.h" />
     <ClInclude Include="core\module_id.h" />
     <ClInclude Include="core\display_info.h" />
     <ClInclude Include="core\instrumentation_server.h" />
@@ -243,6 +244,7 @@
     <ClCompile Include="core\activity_controller.cpp" />
     <ClCompile Include="core\boot_sequencer.cpp" />
     <ClCompile Include="core\discovery_cache.cpp" />
+    <ClCompile Include="core\rendering_steady.cpp" />
     <ClCompile Include="core\module_id.cpp" />
     <ClCompile Include="core\diagnostics_worker.cpp" />
     <ClCompile Include="core\display_info.cpp" />

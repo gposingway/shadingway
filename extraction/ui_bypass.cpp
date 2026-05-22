@@ -4,6 +4,7 @@
 #include "ui_bypass.h"
 
 #include "../core/logging.h"
+#include "../core/rendering_steady.h"
 #include "../pipeline/command_list_state.h"
 #include "../pipeline/event_metrics.h"
 #include "../pipeline/state_tracking.h"
@@ -35,6 +36,13 @@ void UiBypass::note_draw_with_classified_group(reshade::api::command_list* cl,
     if (!enabled_.load(std::memory_order_acquire)) return;
     if (group != ffxiv::GroupId::UI && group != ffxiv::GroupId::UI_2) return;
     if (cl == nullptr) return;
+    // v0.17.0 — gate on rendering-steady. Any transient discontinuity
+    // (alt-tab, Dalamud load, runtime/device swap, pipeline surge during
+    // a cutscene) flips this false. We resume firing render_effects()
+    // only after the render loop has been quiet for kRecoveryFramesRequired.
+    // Cost: one relaxed atomic load (~2 ns). Same shape as the safe_call
+    // boundary check above.
+    if (!::shadingway::core::rendering_steady().is_steady()) return;
     auto* s = cl->get_private_data<pipeline::CommandListState>();
     if (s == nullptr || s->rendered_effects_this_frame) return;
     auto* rt = runtime_.load(std::memory_order_acquire);

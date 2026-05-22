@@ -103,6 +103,9 @@
     <ClInclude Include="core\discovery_cache.h">
       <Filter>Header Files\core</Filter>
     </ClInclude>
+    <ClInclude Include="core\rendering_steady.h">
+      <Filter>Header Files\core</Filter>
+    </ClInclude>
     <ClInclude Include="core\module_id.h">
       <Filter>Header Files\core</Filter>
     </ClInclude>
@@ -247,6 +250,9 @@
       <Filter>Source Files\core</Filter>
     </ClCompile>
     <ClCompile Include="core\discovery_cache.cpp">
+      <Filter>Source Files\core</Filter>
+    </ClCompile>
+    <ClCompile Include="core\rendering_steady.cpp">
       <Filter>Source Files\core</Filter>
     </ClCompile>
     <ClCompile Include="core\module_id.cpp">

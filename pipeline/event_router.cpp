@@ -6,6 +6,7 @@
 #include "../core/activity_controller.h"
 #include "../core/boot_sequencer.h"
 #include "../core/logging.h"
+#include "../core/rendering_steady.h"
 #include "../core/safe_call.h"
 #include "../extraction/constant_extraction.h"
 #include "../extraction/extraction_manager.h"
@@ -128,6 +129,10 @@ void on_init_pipeline(device* /*dev*/, reshade::api::pipeline_layout /*layout*/,
         }
         // Signal the boot sequencer that a new pipeline appeared (always).
         ::shadingway::core::boot_sequencer().note_pipeline_created();
+        // Feed the rendering-steady surge detector. High pipeline-creation
+        // rate within a 3-present window = zone transition / cutscene
+        // boundary; render-effects shouldn't fire mid-transition.
+        ::shadingway::core::rendering_steady().note_pipeline_created();
 
         const bool settled = ::shadingway::core::activity_controller().is_settled();
         if (settled) {
@@ -629,6 +634,10 @@ void on_reshade_present(effect_runtime* runtime) {
     // ActivityController tick: drives Discovering → Settled promotion
     // based on quiet-window counters maintained elsewhere.
     ::shadingway::core::activity_controller().on_present_tick();
+    // RenderingSteady tick: measures frame-to-frame delta + advances
+    // recovery counter. Long delta → steady=false; N consecutive
+    // normal-tempo frames → steady=true.
+    ::shadingway::core::rendering_steady().on_present_tick();
 
     // Each sub-section wraps independently so a failure in one (e.g.,
     // constant_extraction.on_present pushing uniform values) doesn't take
@@ -674,7 +683,11 @@ void on_reshade_present(effect_runtime* runtime) {
 // --- Runtime lifecycle (for deferred control actions) ---
 
 void on_init_effect_runtime(effect_runtime* runtime) {
-    g_active_runtime.store(runtime, std::memory_order_release);
+    auto* prev = g_active_runtime.exchange(runtime, std::memory_order_acq_rel);
+    if (prev != nullptr && prev != runtime) {
+        // Runtime swap mid-session = a render-state discontinuity.
+        ::shadingway::core::rendering_steady().note_runtime_recreated();
+    }
     ::shadingway::core::boot_sequencer().note_runtime_ready();
     extraction::extraction_manager().on_init_effect_runtime(runtime);
     extraction::constant_extraction().on_init_effect_runtime(runtime);

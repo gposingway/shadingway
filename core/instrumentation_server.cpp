@@ -33,6 +33,7 @@
 #include "app_info.h"
 #include "boot_sequencer.h"
 #include "discovery_cache.h"
+#include "rendering_steady.h"
 #include "live_state.h"
 #include "logging.h"
 #include "safe_call.h"
@@ -1395,6 +1396,30 @@ InstrumentationServer::InstrumentationServer(InstrumentationSettings settings)
              [](const httplib::Request&, httplib::Response& res) {
         core::activity_controller().request_retrain();
         send_json(res, {{"ok", true}, {"level", activity_level_name(core::activity_controller().level())}});
+    });
+
+    // GET /api/v1/diagnostics/rendering-steady — sliding-window watchdog
+    // state. Goes false on long frame deltas, runtime/device recreation,
+    // and pipeline-creation surges. Consumers (UI Bypass) gate on
+    // is_steady() to avoid SEH during render-loop transitions.
+    svr.Get("/api/v1/diagnostics/rendering-steady",
+            [](const httplib::Request&, httplib::Response& res) {
+        const auto s = core::rendering_steady().snapshot();
+        send_json(res, {
+            {"steady",                       s.steady},
+            {"consecutive_steady_frames",    s.consecutive_steady_frames},
+            {"recovery_frames_required",     core::RenderingSteady::kRecoveryFramesRequired},
+            {"pause_count_total",            s.pause_count_total},
+            {"last_pause_frame",             s.last_pause_frame},
+            {"last_pause_reason",            s.last_pause_reason},
+            {"last_frame_delta_ms",          s.last_frame_delta_ms},
+            {"pause_threshold_ms",           core::RenderingSteady::kPauseThresholdMs},
+            {"pipelines_in_surge_window",    s.pipelines_in_surge_window},
+            {"surge_window_start_frame",     s.surge_window_start_frame},
+            {"surge_threshold",              core::RenderingSteady::kPipelineSurgeThreshold},
+            {"surge_window_presents",        core::RenderingSteady::kPipelineSurgeWindowPresents},
+            {"frame_index",                  s.frame_index},
+        });
     });
 
     // GET /api/v1/extraction/layouts — current discovery state per semantic.
