@@ -55,8 +55,16 @@ constexpr SemanticConfig kSemanticTable[] = {
     // LayoutDiscoverer can override rt_index via observe_render_targets.
     { "NORMALS",       ffxiv::GroupId::Normals,                4, 0, -1, 0, true  },
     { "MATERIAL",      ffxiv::GroupId::Normals,                4, 0, -1, 1, true  },
-    { "DECALS",        ffxiv::GroupId::DecalNormals,           4, 0, -1, 1, true  },
-    { "DECALS_WATER",  ffxiv::GroupId::DecalNormalsWaterOnly,  4, 0, -1, 2, true  },
+    // Cross-checked v0.16.18 against REST-FFXIV/ReshadeEffectShaderToggler.ini
+    // groups 3 and 9: both decal pixel shaders write their canonical
+    // normals output to MRT slot 0 of their OWN pixel-shader group (each
+    // group's pixel shader is what distinguishes ordinary-decal from
+    // water-decal). Prior v0.16.15-17 had slot 1 and 2 here from a
+    // misreading of REST's INI — discovery promoted those to BGRA8 color
+    // buffers (which happened to be co-bound at slots 1/2) instead of the
+    // RGBA16 normals data we wanted.
+    { "DECALS",        ffxiv::GroupId::DecalNormals,           4, 0, -1, 0, true  },
+    { "DECALS_WATER",  ffxiv::GroupId::DecalNormalsWaterOnly,  4, 0, -1, 0, true  },
     { "ALBEDO",        ffxiv::GroupId::None,                  -1, 0, -1, -1, false },// Phase 6 (research)
 };
 static_assert(std::size(kSemanticTable) == kSemanticCount,
@@ -140,28 +148,32 @@ void ExtractionManager::on_init_device(reshade::api::device* device) {
     // We don't register a discovery hint for it because the discoverer keys
     // on group — it'd collide with NORMALS. We trust the hardcoded rt_index=1.
     {
-        // DECALS: own pixel-shader group (DecalNormals). Live API probe
-        // (v0.16.15) showed 41k observations with 0 matches when filtering
-        // by the typical normals-style formats — the decal RT uses a
-        // different format. Drop the format filter and trust the
-        // preferred_mrt_slot to pick the right one.
+        // DECALS: own pixel-shader group (DecalNormals). RT slot 0 per
+        // REST-FFXIV INI Group3. Same RGBA16-family normals format as
+        // Group1 NORMALS.
         LayoutHint h{};
         h.group = ffxiv::GroupId::DecalNormals;
         h.kind  = LayoutKind::RenderTarget;
         h.stage = 4;
-        // acceptable_formats left empty = accept any format
+        h.acceptable_formats[0] = reshade::api::format::r16g16b16a16_float;
+        h.acceptable_formats[1] = reshade::api::format::r16g16b16a16_unorm;
+        h.acceptable_formats[2] = reshade::api::format::r8g8b8a8_unorm;
         h.screen_resolution = true;
-        h.preferred_mrt_slot = 1;
+        h.preferred_mrt_slot = 0;
         layout_discoverer().register_hint(h);
     }
     {
-        // DECALS_WATER: own group (DecalNormalsWaterOnly).
+        // DECALS_WATER: own group (DecalNormalsWaterOnly). RT slot 0 per
+        // REST-FFXIV INI Group9.
         LayoutHint h{};
         h.group = ffxiv::GroupId::DecalNormalsWaterOnly;
         h.kind  = LayoutKind::RenderTarget;
         h.stage = 4;
+        h.acceptable_formats[0] = reshade::api::format::r16g16b16a16_float;
+        h.acceptable_formats[1] = reshade::api::format::r16g16b16a16_unorm;
+        h.acceptable_formats[2] = reshade::api::format::r8g8b8a8_unorm;
         h.screen_resolution = true;
-        h.preferred_mrt_slot = 2;
+        h.preferred_mrt_slot = 0;
         layout_discoverer().register_hint(h);
     }
 

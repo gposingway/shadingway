@@ -82,6 +82,14 @@ bool load_discovery_cache(DiscoveryCache& out) {
 
     if (!j.is_object()) return false;
     out.schema_version   = j.value("schema_version", 1);
+    // v0.16.18: bumped schema to 2 because the kSemanticTable rt_index
+    // for DECALS and DECALS_WATER changed (both → 0). Cached layouts
+    // from schema 1 may carry stale slot values that would defeat the
+    // re-discovery on this version. We keep loading hashes + constants
+    // from older schemas (those are exe-version-keyed and still valid),
+    // but treat the discovered_layouts array as empty for schema < 2.
+    constexpr int kCurrentLayoutSchema = 2;
+    const bool layouts_compatible = out.schema_version >= kCurrentLayoutSchema;
     out.exe_version      = j.value("exe_version", std::string{});
     out.exe_path         = j.value("exe_path",    std::string{});
     out.saved_at_micros  = j.value("saved_at_micros", int64_t{0});
@@ -118,7 +126,7 @@ bool load_discovery_cache(DiscoveryCache& out) {
             out.promoted_constants.push_back(std::move(cc));
         }
     }
-    if (j.contains("discovered_layouts") && j["discovered_layouts"].is_array()) {
+    if (layouts_compatible && j.contains("discovered_layouts") && j["discovered_layouts"].is_array()) {
         for (const auto& l : j["discovered_layouts"]) {
             if (!l.is_object()) continue;
             CachedLayout cl;
@@ -303,7 +311,7 @@ bool save_current_state_to_cache(const std::string& live_exe_version,
                                  const std::string& live_exe_path) {
     // Gather: all profiles whose resolved_group != None.
     DiscoveryCache c;
-    c.schema_version  = 1;
+    c.schema_version  = 2;  // v0.16.18 — DECALS/DECALS_WATER rt_index correction
     c.exe_version     = live_exe_version;
     c.exe_path        = live_exe_path;
     c.saved_at_micros = now_micros();
