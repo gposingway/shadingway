@@ -131,12 +131,18 @@ if %ERRORLEVEL% neq 0 (
     )
 )
 
-:: Run publish.bat if it exists
-if exist publish.bat (
+:: Run publish.bat if it exists.
+:: Notes:
+::  * Use "%~dp0publish.bat" so the call resolves relative to THIS script's
+::    directory regardless of the caller's CWD (PowerShell `& .\build.bat`
+::    contexts have been observed to mis-resolve unqualified `call publish.bat`).
+::  * Use !ERRORLEVEL! (delayed expansion is enabled at the top of this script)
+::    so the post-call check sees the actual exit code, not the pre-block 0.
+if exist "%~dp0publish.bat" (
     echo.
     echo Running publish script...
-    call publish.bat
-    if %ERRORLEVEL% neq 0 (
+    call "%~dp0publish.bat"
+    if !ERRORLEVEL! neq 0 (
         echo Warning: Publish script completed with errors.
     ) else (
         echo Publish completed successfully.

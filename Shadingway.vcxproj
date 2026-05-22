@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <Project DefaultTargets="Build" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
   <PropertyGroup>
-    <Version>0.0.0.2</Version>
+    <Version>0.16.16.0</Version>
   </PropertyGroup>
   <PropertyGroup>
     <TargetName>shadingway</TargetName>
@@ -9,21 +9,21 @@
   <Target Name="PostBuild" AfterTargets="PostBuildEvent">
     <!-- Create dist directory if it doesn't exist -->
     <MakeDir Directories="$(ProjectDir)dist" Condition="!Exists('$(ProjectDir)dist')" />
-    
+
     <!-- Delete existing .addon file in dist folder if it exists -->
-    <Delete Files="$(ProjectDir)dist\$(TargetName).addon" 
+    <Delete Files="$(ProjectDir)dist\$(TargetName).addon"
             Condition="Exists('$(ProjectDir)dist\$(TargetName).addon')" />
-    
+
     <!-- Copy DLL directly to dist folder as .addon -->
-    <Copy SourceFiles="$(OutDir)$(TargetName).dll" 
+    <Copy SourceFiles="$(OutDir)$(TargetName).dll"
           DestinationFiles="$(ProjectDir)dist\$(TargetName).addon"
           OverwriteReadOnlyFiles="true" />
-    
+
     <!-- Write version to version.txt file -->
-    <WriteLinesToFile File="$(ProjectDir)dist\version.txt" 
-                      Lines="$(Version)" 
+    <WriteLinesToFile File="$(ProjectDir)dist\version.txt"
+                      Lines="$(Version)"
                       Overwrite="true" />
-  </Target>  
+  </Target>
   <ItemGroup Label="ProjectConfigurations">
     <ProjectConfiguration Include="Debug|Win32">
       <Configuration>Debug</Configuration>
@@ -106,6 +106,8 @@
       <ConformanceMode>true</ConformanceMode>
       <PrecompiledHeader>Use</PrecompiledHeader>
       <PrecompiledHeaderFile>pch.h</PrecompiledHeaderFile>
+      <AdditionalIncludeDirectories>.;.\includes\reshade-main\include;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <LanguageStandard>stdcpp20</LanguageStandard>
     </ClCompile>
     <Link>
       <SubSystem>Windows</SubSystem>
@@ -123,6 +125,8 @@
       <ConformanceMode>true</ConformanceMode>
       <PrecompiledHeader>Use</PrecompiledHeader>
       <PrecompiledHeaderFile>pch.h</PrecompiledHeaderFile>
+      <AdditionalIncludeDirectories>.;.\includes\reshade-main\include;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <LanguageStandard>stdcpp20</LanguageStandard>
     </ClCompile>
     <Link>
       <SubSystem>Windows</SubSystem>
@@ -140,7 +144,7 @@
       <ConformanceMode>true</ConformanceMode>
       <PrecompiledHeader>Use</PrecompiledHeader>
       <PrecompiledHeaderFile>pch.h</PrecompiledHeaderFile>
-      <AdditionalIncludeDirectories>.\includes\reshade-main\include;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <AdditionalIncludeDirectories>.;.\includes\reshade-main\include;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
       <LanguageStandard>stdcpp20</LanguageStandard>
     </ClCompile>
     <Link>
@@ -159,7 +163,7 @@
       <ConformanceMode>true</ConformanceMode>
       <PrecompiledHeader>Use</PrecompiledHeader>
       <PrecompiledHeaderFile>pch.h</PrecompiledHeaderFile>
-      <AdditionalIncludeDirectories>.\includes\reshade-main\include;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <AdditionalIncludeDirectories>.;.\includes\reshade-main\include;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
       <LanguageStandard>stdcpp20</LanguageStandard>
     </ClCompile>
     <Link>
@@ -174,6 +178,57 @@
     <ClInclude Include="dllmain.h" />
     <ClInclude Include="framework.h" />
     <ClInclude Include="pch.h" />
+    <ClInclude Include="core\addon_state.h" />
+    <ClInclude Include="core\app_info.h" />
+    <ClInclude Include="core\diagnostics_queue.h" />
+    <ClInclude Include="core\diagnostics_worker.h" />
+    <ClInclude Include="core\activity_controller.h" />
+    <ClInclude Include="core\boot_sequencer.h" />
+    <ClInclude Include="core\discovery_cache.h" />
+    <ClInclude Include="core\module_id.h" />
+    <ClInclude Include="core\display_info.h" />
+    <ClInclude Include="core\instrumentation_server.h" />
+    <ClInclude Include="core\live_state.h" />
+    <ClInclude Include="core\logging.h" />
+    <ClInclude Include="core\ops_jobs.h" />
+    <ClInclude Include="core\preset_info.h" />
+    <ClInclude Include="core\safe_call.h" />
+    <ClInclude Include="core\settings.h" />
+    <ClInclude Include="core\worker_thread.h" />
+    <ClInclude Include="extraction\constant_extraction.h" />
+    <ClInclude Include="extraction\extraction_manager.h" />
+    <ClInclude Include="extraction\layout_discoverer.h" />
+    <ClInclude Include="extraction\rt_census.h" />
+    <ClInclude Include="extraction\srv_census.h" />
+    <ClInclude Include="extraction\ui_bypass.h" />
+    <ClInclude Include="ffxiv\group_signatures.h" />
+    <ClInclude Include="ffxiv\known_hashes.h" />
+    <ClInclude Include="ffxiv\signature_registry.h" />
+    <ClInclude Include="ffxiv\target_detector.h" />
+    <ClInclude Include="integration\rest_detector.h" />
+    <ClInclude Include="pipeline\command_list_state.h" />
+    <ClInclude Include="pipeline\constant_discovery.h" />
+    <ClInclude Include="pipeline\constant_surface.h" />
+    <ClInclude Include="pipeline\descriptor_tracking.h" />
+    <ClInclude Include="pipeline\dxbc_rdef.h" />
+    <ClInclude Include="pipeline\event_log.h" />
+    <ClInclude Include="pipeline\state_tracking.h" />
+    <ClInclude Include="pipeline\event_metrics.h" />
+    <ClInclude Include="pipeline\event_router.h" />
+    <ClInclude Include="pipeline\frame_budget.h" />
+    <ClInclude Include="pipeline\frame_stats.h" />
+    <ClInclude Include="pipeline\hash_overrides.h" />
+    <ClInclude Include="pipeline\jobs.h" />
+    <ClInclude Include="pipeline\pipeline_state.h" />
+    <ClInclude Include="pipeline\resolution_pipeline.h" />
+    <ClInclude Include="pipeline\sha256.h" />
+    <ClInclude Include="pipeline\dxbc.h" />
+    <ClInclude Include="pipeline\shader_hash.h" />
+    <ClInclude Include="pipeline\shader_manager.h" />
+    <ClInclude Include="pipeline\shader_persister.h" />
+    <ClInclude Include="pipeline\shader_profile.h" />
+    <ClInclude Include="training\training_session.h" />
+    <ClInclude Include="ui\overlay.h" />
   </ItemGroup>
   <ItemGroup>
     <ClCompile Include="dllmain.cpp" />
@@ -183,9 +238,63 @@
       <PrecompiledHeader Condition="'$(Configuration)|$(Platform)'=='Release|Win32'">Create</PrecompiledHeader>
       <PrecompiledHeader Condition="'$(Configuration)|$(Platform)'=='Release|x64'">Create</PrecompiledHeader>
     </ClCompile>
+    <ClCompile Include="core\addon_state.cpp" />
+    <ClCompile Include="core\app_info.cpp" />
+    <ClCompile Include="core\activity_controller.cpp" />
+    <ClCompile Include="core\boot_sequencer.cpp" />
+    <ClCompile Include="core\discovery_cache.cpp" />
+    <ClCompile Include="core\module_id.cpp" />
+    <ClCompile Include="core\diagnostics_worker.cpp" />
+    <ClCompile Include="core\display_info.cpp" />
+    <ClCompile Include="core\instrumentation_server.cpp" />
+    <ClCompile Include="core\live_state.cpp" />
+    <ClCompile Include="core\logging.cpp" />
+    <ClCompile Include="core\ops_jobs.cpp" />
+    <ClCompile Include="core\preset_info.cpp" />
+    <ClCompile Include="core\safe_call.cpp" />
+    <ClCompile Include="core\settings.cpp" />
+    <ClCompile Include="core\worker_thread.cpp" />
+    <ClCompile Include="extraction\constant_extraction.cpp" />
+    <ClCompile Include="extraction\extraction_manager.cpp" />
+    <ClCompile Include="extraction\layout_discoverer.cpp" />
+    <ClCompile Include="extraction\rt_census.cpp" />
+    <ClCompile Include="extraction\srv_census.cpp" />
+    <ClCompile Include="extraction\ui_bypass.cpp" />
+    <ClCompile Include="ffxiv\group_signatures.cpp" />
+    <ClCompile Include="ffxiv\known_hashes.cpp" />
+    <ClCompile Include="ffxiv\signature_registry.cpp" />
+    <ClCompile Include="ffxiv\target_detector.cpp" />
+    <ClCompile Include="integration\rest_detector.cpp" />
+    <ClCompile Include="pipeline\constant_discovery.cpp" />
+    <ClCompile Include="pipeline\descriptor_tracking.cpp" />
+    <ClCompile Include="pipeline\dxbc_rdef.cpp" />
+    <ClCompile Include="pipeline\event_log.cpp" />
+    <ClCompile Include="pipeline\state_tracking.cpp" />
+    <ClCompile Include="pipeline\event_metrics.cpp" />
+    <ClCompile Include="pipeline\event_router.cpp" />
+    <ClCompile Include="pipeline\frame_budget.cpp" />
+    <ClCompile Include="pipeline\frame_stats.cpp" />
+    <ClCompile Include="pipeline\hash_overrides.cpp" />
+    <ClCompile Include="pipeline\jobs.cpp" />
+    <ClCompile Include="pipeline\pipeline_state.cpp" />
+    <ClCompile Include="pipeline\resolution_pipeline.cpp" />
+    <ClCompile Include="pipeline\sha256.cpp" />
+    <ClCompile Include="pipeline\dxbc.cpp" />
+    <ClCompile Include="pipeline\shader_hash.cpp" />
+    <ClCompile Include="pipeline\shader_manager.cpp" />
+    <ClCompile Include="pipeline\shader_persister.cpp" />
+    <ClCompile Include="pipeline\shader_profile.cpp" />
+    <ClCompile Include="training\training_session.cpp" />
+    <ClCompile Include="ui\overlay.cpp" />
   </ItemGroup>
   <ItemGroup>
     <None Include="vcpkg.json" />
+    <None Include="docs\plans\ffxiv-layered-resolution.md" />
+    <None Include="docs\probes\albedo_hunt.fx" />
+    <None Include="docs\plans\v0_14_descriptor_tracking.md" />
+    <None Include="docs\plans\v0_15_constant_discovery.md" />
+    <None Include="docs\plans\v0_16_state_tracking.md" />
+    <None Include="docs\STATE.md" />
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
   <ImportGroup Label="ExtensionTargets">

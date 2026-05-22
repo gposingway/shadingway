@@ -1,13 +1,24 @@
-// pch.h: This is a precompiled header file.
-// Files listed below are compiled only once, improving build performance for future builds.
-// This also affects IntelliSense performance, including code completion and many code browsing features.
-// However, files listed here are ALL re-compiled if any one of them is updated between builds.
-// Do not add files here that you will be updating frequently as this negates the performance advantage.
+// pch.h: Precompiled header. Headers listed here are compiled once and reused
+// across the project. Add only stable, widely-used headers to keep PCH
+// invalidation rare.
 
 #ifndef PCH_H
 #define PCH_H
 
-// add headers that you want to pre-compile here
 #include "framework.h"
 
-#endif //PCH_H
+// ImGui must be included BEFORE reshade.hpp (which transitively includes
+// reshade_overlay.hpp). The overlay header defines inline wrappers in the
+// ImGui namespace that reference ImGui types — those need to be declared
+// first or the wrappers won't compile.
+//
+// ReShade requires ImTextureID == ImU64 (8 bytes). ImGui v1.91.8's default
+// ImTextureID is already 64-bit on x64, but we define explicitly to be safe.
+#define ImTextureID ImU64
+#include <imgui.h>
+
+// ReShade addon API is included by nearly every file in the project; putting
+// it in the PCH cuts incremental build times significantly.
+#include <reshade.hpp>
+
+#endif // PCH_H

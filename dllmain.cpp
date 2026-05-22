@@ -1,411 +1,319 @@
+// shadingway/dllmain.cpp
+//
+// Phase 0 entry point. Responsibilities (kept deliberately thin):
+//   - Register the addon and ReShade event handlers in DllMain.
+//   - Lazy-start the DiagnosticsWorker on the first init_device event (cannot
+//     spawn threads from DllMain due to the Windows loader lock).
+//   - Route on_preset_change / on_technique_state_change events to the worker
+//     via publish_snapshot() — no synchronous disk writes on the event thread.
+//   - Stop the worker when the last device is destroyed, with a defensive
+//     fallback in DLL_PROCESS_DETACH.
+//
+// All actual logic lives in core/, pipeline/, ui/. This file is the wiring.
+
 #include "pch.h"
+
+#include "core/activity_controller.h"
+#include "core/addon_state.h"
+#include "core/app_info.h"
+#include "core/boot_sequencer.h"
+#include "core/diagnostics_worker.h"
+#include "core/discovery_cache.h"
+#include "core/instrumentation_server.h"
+#include "core/logging.h"
+#include "core/ops_jobs.h"
+#include "core/safe_call.h"
+#include "core/settings.h"
+#include "ffxiv/signature_registry.h"
+#include "ffxiv/target_detector.h"
+#include "extraction/constant_extraction.h"
+#include "extraction/extraction_manager.h"
+#include "extraction/ui_bypass.h"
+#include "integration/rest_detector.h"
+#include "pipeline/descriptor_tracking.h"
+#include "pipeline/event_router.h"
+#include "pipeline/resolution_pipeline.h"
+#include "ui/overlay.h"
+
+#include <Windows.h>
+#include <atomic>
 #include <reshade.hpp>
-#include <fstream>
-#include <string>
-#include <nlohmann/json.hpp>
-#include <map>
-#include <vector>
-#include <filesystem> // Required for filesystem operations
-#include "dllmain.h"
-#include <format> // Include for std::format
-#include <sstream> // Include for stringstream
-#include <Windows.h> // Include for GetCurrentProcessId
-#include <cmath> // Include for round function
 
-using json = nlohmann::json;
-namespace fs = std::filesystem; // Namespace alias for filesystem
+using namespace shadingway;
 
-// --- Global Addon State ---
-namespace shadingway
-{
-	// Global addon state variables
-	std::string current_preset_path; // Stores the path of the currently active preset
-	static bool effects_enabled_state = true; // Tracks whether effects are enabled or disabled
-	static bool debug_mode = false; // Debug flag: set to 'true' to enable logging of definitions and static properties
+namespace {
 
-	// --- Function Forward Declarations ---
-	void write_options_to_json(reshade::api::effect_runtime* runtime); // Forward declaration
+// Globals constructed at DLL load; threads are NOT started until the first
+// init_device event — see ensure_workers_started (cannot spawn threads from
+// DllMain due to the loader lock).
+core::DiagnosticsWorker* g_diagnostics = nullptr;
+core::InstrumentationServer* g_instrumentation = nullptr; // nullptr if disabled
 
-	// --- Display Information Functions ---
-	struct DisplayInfo {
-		uint32_t width = 0;
-		uint32_t height = 0;
-		float aspect_ratio = 0.0f;
-		std::string screen_type = "unknown";
-	};
-	
-	DisplayInfo get_display_info(reshade::api::effect_runtime* runtime);
-	std::string determine_screen_type(uint32_t width, uint32_t height);
+// Device refcount: when the last device goes away we stop the workers.
+std::atomic<int> g_device_refcount{0};
 
-	// --- Logging Wrappers ---
-	namespace logging {
-		void message(reshade::log::level level, const std::string& message);
-		void debug(const std::string& message);
-		void info(const std::string& message);
-		void warning(const std::string& message);
-		void error(const std::string& message);
-	}
+// One-shot flag so we only start workers once, even if multiple devices init
+// concurrently.
+std::atomic<bool> g_workers_started{false};
 
-	// --- ReShade Event Handlers ---
-	static void on_preset_change(reshade::api::effect_runtime* runtime, const char* path);
-	static bool on_technique_state_change(reshade::api::effect_runtime* runtime, reshade::api::effect_technique technique, bool enabled);
-
-	// --- Utility Functions ---
-	struct PresetInfo;
-	PresetInfo get_detailed_preset_info();
-	std::map<std::string, std::string> fetch_preprocessor_data(reshade::api::effect_runtime* runtime, const std::vector<std::string>& names, const char* log_prefix);
-	std::pair<std::map<std::string, std::string>, std::map<std::string, std::string>> get_preprocessor_definitions(reshade::api::effect_runtime* runtime);
-} // namespace shadingway
-
-
-// --- DLL Entry Point ---
-BOOL APIENTRY DllMain(HMODULE hModule, DWORD fdwReason, LPVOID lpReserved)
-{
-	using namespace shadingway; // Bring namespace shadingway into scope for DllMain
-
-	switch (fdwReason)
-	{
-	case DLL_PROCESS_ATTACH:
-		if (!reshade::register_addon(hModule)) {
-			logging::error("DllMain: Failed to register addon!");
-			return FALSE; // DLL initialization failed
-		}
-		logging::info("DllMain: DLL_PROCESS_ATTACH, addon registered");
-
-		// Register ReShade event handlers
-		reshade::register_event<reshade::addon_event::reshade_set_current_preset_path>(on_preset_change);
-		reshade::register_event<reshade::addon_event::reshade_set_technique_state>(on_technique_state_change);
-		logging::info("DllMain: Registered ReShade events");
-
-		write_options_to_json(nullptr); // Initial state save on addon load
-		logging::info("DllMain: Initial state saved to JSON on addon load.");
-		break;
-
-	case DLL_PROCESS_DETACH:
-		logging::info("DllMain: DLL_PROCESS_DETACH, addon unregistered");
-
-		// Unregister ReShade event handlers
-		reshade::unregister_event<reshade::addon_event::reshade_set_current_preset_path>(on_preset_change);
-		reshade::unregister_event<reshade::addon_event::reshade_set_technique_state>(on_technique_state_change);
-		logging::info("DllMain: Unregistered ReShade events");
-
-		reshade::unregister_addon(hModule); // Unregister the addon from ReShade
-		break;
-
-	case DLL_THREAD_ATTACH:
-	case DLL_THREAD_DETACH:
-		break; // Thread attach/detach events are not handled in this addon
-	}
-	return TRUE; // DLL entry point success
+void ensure_workers_started() {
+    bool expected = false;
+    if (g_workers_started.compare_exchange_strong(expected, true)) {
+        if (g_diagnostics) g_diagnostics->start();
+        if (g_instrumentation) g_instrumentation->start();
+        // Stage workers (Hashing → DxbcParsing → SignatureMatching) and the
+        // state-machine controller. Safe to spawn threads here — we're on the
+        // ReShade event thread, not the DllMain loader-lock thread.
+        pipeline::resolution_controller().initialize();
+    }
 }
 
+void ensure_workers_stopped() {
+    bool was_started = g_workers_started.exchange(false);
+    if (was_started) {
+        pipeline::resolution_controller().shutdown();
+        if (g_instrumentation) g_instrumentation->stop();
+        if (g_diagnostics) g_diagnostics->stop();
+    }
+}
 
-// --- ReShade Event Handlers ---
-namespace shadingway
-{
-	struct PresetInfo {
-		std::string path;
-		std::string name;
-		std::string collection;
-	};
+// --- ReShade event handlers ---
 
-	// Explicitly define NAME and DESCRIPTION *inside* the namespace
-	const char* NAME = "Shadingway"; // Addon name
-	const char* DESCRIPTION = "Logs ReShade preset path, preset name, preset collection, effect status, screen resolution to a JSON file. Preprocessor definitions and static properties are logged only when debug mode is enabled.";
-	const char* AUTHOR = "Leon Aquitaine"; // Addon author
+void on_init_device(reshade::api::device* device) {
+    g_device_refcount.fetch_add(1, std::memory_order_acq_rel);
+    ensure_workers_started();
+    core::boot_sequencer().note_device_ready();
+    // Bootstrapping → Discovering on first device-init. No-op on subsequent
+    // device events (the transition is idempotent).
+    core::activity_controller().transition_to_discovering();
+    pipeline::descriptor_tracking::descriptor_tracker().on_init_device(device);
+    extraction::extraction_manager().on_init_device(device);
+    extraction::constant_extraction().on_init_device(device);
+    extraction::ui_bypass().on_init_device(device);
+}
 
-	static void on_preset_change(reshade::api::effect_runtime* runtime, const char* path)
-	{
-		logging::info(std::format("on_preset_change: Event triggered, new preset path: {}", (path ? path : "(nullptr)")));
-		current_preset_path = path ? path : ""; // Update preset path, handle null path (preset unloaded)
-		write_options_to_json(runtime); // Write state to JSON on preset change
-		logging::info("on_preset_change: Finished");
-	}
+void on_destroy_device(reshade::api::device* device) {
+    extraction::ui_bypass().on_destroy_device(device);
+    extraction::constant_extraction().on_destroy_device(device);
+    extraction::extraction_manager().on_destroy_device(device);
+    pipeline::descriptor_tracking::descriptor_tracker().on_destroy_device(device);
+    core::boot_sequencer().note_device_destroyed();
+    const int prev = g_device_refcount.fetch_sub(1, std::memory_order_acq_rel);
+    if (prev == 1) {
+        // Last device gone — stop workers. Subsequent device re-init (rare)
+        // will restart them via g_workers_started's exchange().
+        ensure_workers_stopped();
+    }
+}
 
-	static bool on_technique_state_change(reshade::api::effect_runtime* runtime, reshade::api::effect_technique technique, bool enabled)
-	{
-		write_options_to_json(runtime); // Write state to JSON on technique state change
-		logging::info("on_technique_state_change: Finished");
-		return false;
-	}
+void on_preset_change(reshade::api::effect_runtime* runtime, const char* path) {
+    logging::info(std::string("on_preset_change: path=") + (path ? path : "(nullptr)"));
+    core::set_current_preset_path(path ? path : "");
+    if (g_diagnostics != nullptr) {
+        core::publish_snapshot(runtime, g_diagnostics->queue());
+    }
+}
 
+bool on_technique_state_change(reshade::api::effect_runtime* runtime,
+                               reshade::api::effect_technique /*technique*/,
+                               bool /*enabled*/) {
+    if (g_diagnostics != nullptr) {
+        core::publish_snapshot(runtime, g_diagnostics->queue());
+    }
+    return false;
+}
 
-	// --- JSON Output Function ---
-	void write_options_to_json(reshade::api::effect_runtime* runtime)
-	{
-		logging::info("write_options_to_json: Started");
+} // namespace
 
-		PresetInfo presetInfo = get_detailed_preset_info();
-		DWORD processId = GetCurrentProcessId(); // Get current process ID
+// --- DLL entry point ---
 
-		json outputJson;
+BOOL APIENTRY DllMain(HMODULE hModule, DWORD fdwReason, LPVOID /*lpReserved*/) {
+    switch (fdwReason) {
+    case DLL_PROCESS_ATTACH: {
+        if (!reshade::register_addon(hModule)) {
+            return FALSE;
+        }
 
-		outputJson["pid"] = processId; // Add process ID to JSON as "pid"
-		json presetJson;
-		presetJson["path"] = presetInfo.path;
-		presetJson["name"] = presetInfo.name;
-		presetJson["collection"] = presetInfo.collection;
-		outputJson["preset"] = presetJson;
-		outputJson["effects"] = {
-			{"enabled", effects_enabled_state}
-		};
-		
-		// Add display information to the JSON output
-		DisplayInfo displayInfo = get_display_info(runtime);
-		json displayJson;
-		displayJson["width"] = displayInfo.width;
-		displayJson["height"] = displayInfo.height;
-		displayJson["aspect_ratio"] = round(displayInfo.aspect_ratio * 1000) / 1000.0f; // Round to 3 decimal places
-		displayJson["screen_type"] = displayInfo.screen_type;
-		outputJson["display"] = displayJson;
+        // Load settings synchronously (single small JSON read; no threading).
+        const auto settings = core::load_settings();
+        core::set_initial_settings(settings);
+        logging::set_debug_mode(settings.logging.debug_mode);
 
-		if (debug_mode)
-		{
-			logging::debug("write_options_to_json: Debug mode is ON, logging definitions and static properties.");
-			json definitionsJson;
-			json staticPropertiesJson;
-			std::pair<std::map<std::string, std::string>, std::map<std::string, std::string>> preprocessorData = get_preprocessor_definitions(runtime);
-			std::map<std::string, std::string> preprocessorDefinitions = preprocessorData.first;
-			std::map<std::string, std::string> staticProperties = preprocessorData.second;
+        // Register every safe_call-protected module BEFORE event handlers
+        // start firing. Each module's disable callback releases its
+        // runtime hooks when the failure policy auto-disables it. Order
+        // doesn't matter for registration — only for the disable callbacks
+        // (which fire one-at-a-time on demand).
+        {
+            using namespace core;
+            auto& h = module_health();
+            h.register_module(modules::kEventRouter,        "Event Router");
+            h.register_module(modules::kDescriptorTracking, "Descriptor Tracking");
+            h.register_module(modules::kConstantExtraction, "Constant Extraction");
+            h.register_module(modules::kConstantDiscovery,  "Constant Discovery");
+            h.register_module(modules::kRtCensus,           "RT Census");
+            h.register_module(modules::kSrvCensus,          "SRV Census");
+            h.register_module(modules::kExtractionManager,  "Extraction (production)");
+            h.register_module(modules::kProbe,              "Extraction (probe)");
+            h.register_module(modules::kUiBypass,           "UI Bypass",
+                              []() { extraction::ui_bypass().set_enabled(false); });
+            h.register_module(modules::kStateTracking,     "State Tracking");
+            h.register_module(modules::kResolutionPipeline,"Resolution Pipeline");
+            h.register_module(modules::kSignatureMatching, "Signature Matching");
+        }
 
-			for (const auto& pair : preprocessorDefinitions) {
-				definitionsJson[pair.first] = pair.second;
-			}
-			outputJson["definitions"] = definitionsJson;
+        // Boot sequencer: declare each module's minimum required boot phase.
+        // Modules whose phase requirement isn't met short-circuit at the
+        // safe_call boundary — invisible no-op, no crashes from racing the
+        // game's own startup. Most modules need only DeviceReady; UI Bypass
+        // is the heavyweight that requires PipelinesStable (the game has
+        // stopped streaming new shaders) because render_effects() touches
+        // the back buffer + active pipeline state that only stabilises late.
+        {
+            using namespace core;
+            auto& bs = boot_sequencer();
+            bs.initialize();
+            bs.register_required_phase(modules::kEventRouter,        BootPhase::AddonLoaded);
+            bs.register_required_phase(modules::kDescriptorTracking, BootPhase::DeviceReady);
+            bs.register_required_phase(modules::kConstantExtraction, BootPhase::DeviceReady);
+            bs.register_required_phase(modules::kConstantDiscovery,  BootPhase::DeviceReady);
+            bs.register_required_phase(modules::kRtCensus,           BootPhase::DeviceReady);
+            bs.register_required_phase(modules::kSrvCensus,          BootPhase::DeviceReady);
+            bs.register_required_phase(modules::kExtractionManager,  BootPhase::RuntimeReady);
+            bs.register_required_phase(modules::kProbe,              BootPhase::RuntimeReady);
+            bs.register_required_phase(modules::kUiBypass,           BootPhase::PipelinesStable);
+            bs.register_required_phase(modules::kStateTracking,      BootPhase::DeviceReady);
+            bs.register_required_phase(modules::kResolutionPipeline, BootPhase::AddonLoaded);
+            bs.register_required_phase(modules::kSignatureMatching,  BootPhase::DeviceReady);
+        }
 
-			for (const auto& pair : staticProperties) {
-				staticPropertiesJson[pair.first] = pair.second;
-			}
-			outputJson["static_properties"] = staticPropertiesJson;
-		}
-		else
-		{
-			logging::debug("write_options_to_json: Debug mode is OFF, skipping definitions and static properties logging.");
-		}
+        // ActivityController: tool-level Bootstrapping → Discovering → Settled
+        // gate. Modules consult activity_controller().is_settled() to short-
+        // circuit their discovery/analysis machinery once the steady-state
+        // hash set + extraction targets are confirmed.
+        core::activity_controller().initialize();
 
-		std::string filePath = "shadingway.addon-state.json"; // Output JSON file path
-		std::string absoluteFilePath = fs::absolute(filePath).string(); // Get absolute file path for logging
+        // Run cheap, synchronous detectors here (Win32 file IO only, no thread
+        // creation, no LoadLibrary) so /status and /info have real data
+        // immediately. These are safe in DllMain loader-lock context.
+        const auto target_info = ffxiv::detect_target();
+        core::set_target_info(target_info);
+        const auto rest_info = integration::detect_rest(hModule);
+        core::set_rest_info(rest_info);
 
-		logging::info(std::format("write_options_to_json: State file: {}", absoluteFilePath));
+        // v0.16.8: load the discovery cache. If the cache's exe_version
+        // matches the live target's, replay all discovered (crc32 → group)
+        // tuples into the runtime hash overrides and force-promote any
+        // cached constants. Cold-start sessions on a known exe skip the
+        // long Discovering window entirely. Pure file I/O — safe under the
+        // loader lock.
+        if (target_info.detected && !target_info.file_version.empty()) {
+            const bool cache_hit = core::apply_discovery_cache_if_matching(
+                target_info.file_version);
+            core::activity_controller().set_cache_hit(cache_hit);
+            if (cache_hit) {
+                logging::info("DllMain: discovery cache HIT — fast-path validation will start "
+                              "after FirstPresent");
+            }
+        }
 
-		std::ofstream outputFile(filePath);
-		outputFile << outputJson.dump(4); // Write JSON to file, with indentation for readability
+        // Register a callback so that once we reach Settled, we persist the
+        // current state of discovered hashes + promoted constants. Next
+        // launch on the same exe will load that cache and fast-path.
+        core::activity_controller().on_enter_settled([target_info]() {
+            if (!target_info.detected || target_info.file_version.empty()) return;
+            core::save_current_state_to_cache(target_info.file_version, target_info.exe_path);
+        });
+        // v0.16: in Cooperative mode (REST present), default UI bypass to
+        // OFF. REST already does the bypass; we don't compete unless the
+        // user explicitly opts in via the API.
+        if (rest_info.detected) {
+            extraction::ui_bypass().set_enabled(false);
+            logging::info("DllMain: REST detected → ui_bypass defaulted to OFF (cooperative mode)");
+        }
 
-		logging::info("write_options_to_json: Wrote state to JSON file");
-		logging::info("write_options_to_json: Finished");
-	}
+        // Initialize the signature registry: load shadingway-signatures.json
+        // if present, else seed from built-in defaults and write the file.
+        // This call is safe at loader-lock context — only filesystem I/O,
+        // no thread creation.
+        ffxiv::signature_registry().initialize();
 
+        // Register the one-shot operational Jobs (persist-dump, re-resolve,
+        // fidelity-test, bundle-export, reload-effects). They live in the
+        // global JobRegistry; the overlay and the HTTP API both render them
+        // through the same surface. No threads started here.
+        core::register_ops_jobs();
 
-	// --- Utility Function Implementations ---
+        // Allocate (don't start) the diagnostics worker and, if opted in, the
+        // instrumentation server. Threads start on first init_device event.
+        g_diagnostics = new core::DiagnosticsWorker();
+        if (settings.instrumentation.enabled) {
+            g_instrumentation = new core::InstrumentationServer(settings.instrumentation);
+            logging::info("DllMain: instrumentation server enabled (will start on first device init)");
+        }
 
+        reshade::register_event<reshade::addon_event::init_device>(on_init_device);
+        reshade::register_event<reshade::addon_event::destroy_device>(on_destroy_device);
+        reshade::register_event<reshade::addon_event::reshade_set_current_preset_path>(on_preset_change);
+        reshade::register_event<reshade::addon_event::reshade_set_technique_state>(on_technique_state_change);
 
+        // Phase 1: pipeline observation. All event handlers here are no-action
+        // (we don't suppress draws, don't modify state) — purely observational.
+        pipeline::event_router::register_events();
 
-	PresetInfo get_detailed_preset_info()
-	{
-		PresetInfo info;
-		info.path = current_preset_path;
-		info.name = "(unknown)";
-		info.collection = "(unknown)";
+        ui::register_overlay();
 
-		logging::info("get_detailed_preset_info: Started");
-		if (current_preset_path.empty()) {
-			logging::warning("get_detailed_preset_info: current_preset_path is empty.");
-			return info;
-		}
+        logging::info("DllMain: addon registered (Phase 1 — observation)");
+        break;
+    }
 
-		info.path = current_preset_path;
+    case DLL_PROCESS_DETACH: {
+        logging::info("DllMain: detach");
 
-		// Extract preset name and collection from path string
-		size_t lastSlash = current_preset_path.find_last_of("\\/");
-		std::string filename = (lastSlash == std::string::npos) ? current_preset_path : current_preset_path.substr(lastSlash + 1);
-		size_t iniExtensionPos = filename.rfind(".ini");
-		info.name = (iniExtensionPos != std::string::npos) ? filename.substr(0, iniExtensionPos) : filename;
+        ui::unregister_overlay();
 
-		size_t collectionStartPos = current_preset_path.find("reshade-presets");
-		if (collectionStartPos != std::string::npos) {
-			size_t collectionPathStart = collectionStartPos + std::string("reshade-presets").length();
-			if (collectionPathStart < current_preset_path.length()) {
-				std::string collectionPath = current_preset_path.substr(collectionPathStart);
-				if (collectionPath.starts_with("\\") || collectionPath.starts_with("/"))
-					collectionPath = collectionPath.substr(1);
+        pipeline::event_router::unregister_events();
 
-				std::stringstream ss(collectionPath);
-				std::string segment;
-				if (std::getline(ss, segment, '\\') || std::getline(ss, segment, '/'))
-					info.collection = segment;
-				else
-					info.collection = collectionPath;
-			}
-		}
+        reshade::unregister_event<reshade::addon_event::reshade_set_technique_state>(on_technique_state_change);
+        reshade::unregister_event<reshade::addon_event::reshade_set_current_preset_path>(on_preset_change);
+        reshade::unregister_event<reshade::addon_event::destroy_device>(on_destroy_device);
+        reshade::unregister_event<reshade::addon_event::init_device>(on_init_device);
 
-		logging::info(std::format("get_detailed_preset_info: Path: {}, Preset Name: {}, Collection: {}", info.path, info.name, info.collection));
-		logging::info("get_detailed_preset_info: Finished");
-		return info;
-	}
+        // Defensive: ensure all workers are stopped even if destroy_device
+        // never fired. Workers only do file I/O, queue waits, and the
+        // httplib::Server::listen() loop, which we explicitly unblock via
+        // svr.stop() in InstrumentationServer::on_stop_requested().
+        ensure_workers_stopped();
+        if (g_instrumentation != nullptr) {
+            delete g_instrumentation;
+            g_instrumentation = nullptr;
+        }
+        if (g_diagnostics != nullptr) {
+            delete g_diagnostics;
+            g_diagnostics = nullptr;
+        }
 
+        reshade::unregister_addon(hModule);
+        break;
+    }
 
-	std::map<std::string, std::string> fetch_preprocessor_data(reshade::api::effect_runtime* runtime, const std::vector<std::string>& names, const char* log_prefix)
-	{
-		std::map<std::string, std::string> data_map;
-		if (runtime == nullptr) {
-			logging::warning(std::format("fetch_preprocessor_data: {} runtime is nullptr, returning empty map", log_prefix));
-			return data_map;
-		}
+    case DLL_THREAD_ATTACH:
+    case DLL_THREAD_DETACH:
+        break;
+    }
+    return TRUE;
+}
 
-		char value_buffer[256];
-		size_t value_size;
-		bool success;
+// --- Required addon metadata exports ---
 
-		for (const std::string& name : names)
-		{
-			value_size = sizeof(value_buffer) - 1;
-			success = runtime->get_preprocessor_definition(name.c_str(), value_buffer, &value_size);
-			if (success)
-			{
-				data_map[name] = value_buffer;
-			}
-			else
-			{
-				data_map[name] = "not_found";
-			}
-		}
-		return data_map;
-	}
+namespace {
+const char* kAddonName        = "Shadingway";
+const char* kAddonDescription = "FFXIV-specialized ReShade addon: exposes ReShade configuration to external tools, with engine-data extraction and self-healing shader-hash discovery layered in progressively.";
+const char* kAddonAuthor      = "Leon Aquitaine";
+} // namespace
 
-
-	std::pair<std::map<std::string, std::string>, std::map<std::string, std::string>> get_preprocessor_definitions(reshade::api::effect_runtime* runtime)
-	{
-		logging::info("get_preprocessor_definitions: Started");
-		std::map<std::string, std::string> definitions_map;
-		std::map<std::string, std::string> static_properties_map;
-
-		std::vector<std::string> definition_names = {
-			"RESHADE_DEPTH_LINEARIZATION_FAR_PLANE",
-			"RESHADE_DEPTH_INPUT_IS_UPSIDE_DOWN",
-			"RESHADE_DEPTH_INPUT_IS_REVERSED",
-			"RESHADE_DEPTH_INPUT_IS_LOGARITHMIC",
-			"_Copyright_Texture_Source",
-			"MXAO_SMOOTHNORMALS"
-		};
-
-		std::vector<std::string> static_property_names = {
-			"__VENDOR__",
-			"__DEVICE__",
-			"__RENDERER__",
-			"__APPLICATION__",
-			"RESHADE_VERSION",
-			"RESHADE_API_VERSION"
-		};
-
-		definitions_map = fetch_preprocessor_data(runtime, definition_names, "Definitions");
-		static_properties_map = fetch_preprocessor_data(runtime, static_property_names, "Static Properties");
-
-		logging::info("get_preprocessor_definitions: Finished, returning definitions and static properties");
-		return std::make_pair(definitions_map, static_properties_map);
-	}
-
-
-	// --- Display Information Functions ---
-	DisplayInfo get_display_info(reshade::api::effect_runtime* runtime)
-	{
-		DisplayInfo info;
-		
-		if (runtime == nullptr) {
-			logging::warning("get_display_info: Runtime is nullptr, returning default values");
-			return info;
-		}
-		
-		// Get current resolution from ReShade
-		uint32_t width = 0, height = 0;
-		runtime->get_screenshot_width_and_height(&width, &height);
-		
-		info.width = width;
-		info.height = height;
-		
-		// Calculate aspect ratio
-		if (height > 0) {
-			info.aspect_ratio = static_cast<float>(width) / static_cast<float>(height);
-		}
-		
-		// Determine screen type based on resolution
-		info.screen_type = determine_screen_type(width, height);
-		
-		logging::info(std::format("get_display_info: Resolution: {}x{}, Aspect Ratio: {:.3f}, Screen Type: {}", 
-			width, height, info.aspect_ratio, info.screen_type));
-		
-		return info;
-	}
-	
-	std::string determine_screen_type(uint32_t width, uint32_t height)
-	{
-		// If either dimension is zero, return "unknown"
-		if (width == 0 || height == 0) {
-			return "unknown";
-		}
-		
-		// Calculate total pixels (roughly corresponds to marketing terms)
-		const uint64_t total_pixels = static_cast<uint64_t>(width) * static_cast<uint64_t>(height);
-		
-		// Determine screen type based on resolution heuristics
-		if (total_pixels >= 33177600) { // 8K (7680x4320)
-			return "8k";
-		}
-		else if (total_pixels >= 8294400) { // 4K (3840x2160)
-			return "4k";
-		}
-		else if (total_pixels >= 3686400) { // 2K/1440p (2560x1440)
-			return "2k";
-		}
-		else if (total_pixels >= 2073600) { // 1080p (1920x1080)
-			return "1080p";
-		}
-		else if (total_pixels >= 921600) { // 720p (1280x720)
-			return "720p";
-		}
-		else if (total_pixels >= 480000) { // 480p (800x600)
-			return "480p";
-		}
-		else {
-			return "low-res";
-		}
-	}
-
-
-	// --- Logging Wrapper Implementations ---
-	namespace logging {
-		void message(reshade::log::level level, const std::string& message)
-		{
-			reshade::log::message(level, message.c_str());
-		}
-
-		void debug(const std::string& message)
-		{
-			if (debug_mode)
-				logging::message(reshade::log::level::debug, message);
-		}
-
-		void info(const std::string& message)
-		{
-			logging::message(reshade::log::level::info, message);
-		}
-
-		void warning(const std::string& message)
-		{
-			logging::message(reshade::log::level::warning, message);
-		}
-
-		void error(const std::string& message)
-		{
-			logging::message(reshade::log::level::error, message);
-		}
-	}
-
-} // namespace shadingway
-
-
-// Explicitly export NAME and DESCRIPTION for ReShade
 extern "C" {
-	__declspec(dllexport) const char* NAME = shadingway::NAME;
-	__declspec(dllexport) const char* DESCRIPTION = shadingway::DESCRIPTION;
-	__declspec(dllexport) const char* AUTHOR = shadingway::AUTHOR;
+__declspec(dllexport) const char* NAME        = kAddonName;
+__declspec(dllexport) const char* DESCRIPTION = kAddonDescription;
+__declspec(dllexport) const char* AUTHOR      = kAddonAuthor;
 }

@@ -1,4 +1,4 @@
-﻿<?xml version="1.0" encoding="utf-8"?>
+<?xml version="1.0" encoding="utf-8"?>
 <Project ToolsVersion="4.0" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
   <ItemGroup>
     <Filter Include="Source Files">
@@ -13,6 +13,46 @@
       <UniqueIdentifier>{67DA6AB6-F800-4c08-8B7A-83BB121AAD01}</UniqueIdentifier>
       <Extensions>rc;ico;cur;bmp;dlg;rc2;rct;bin;rgs;gif;jpg;jpeg;jpe;resx;tiff;tif;png;wav;mfcribbon-ms</Extensions>
     </Filter>
+    <Filter Include="Source Files\core">
+      <UniqueIdentifier>{0A1B2C3D-1111-4111-8111-111111111101}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="Source Files\pipeline">
+      <UniqueIdentifier>{0A1B2C3D-1111-4111-8111-111111111102}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="Source Files\ui">
+      <UniqueIdentifier>{0A1B2C3D-1111-4111-8111-111111111103}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="Source Files\ffxiv">
+      <UniqueIdentifier>{0A1B2C3D-1111-4111-8111-111111111104}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="Source Files\integration">
+      <UniqueIdentifier>{0A1B2C3D-1111-4111-8111-111111111105}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="Source Files\extraction">
+      <UniqueIdentifier>{0A1B2C3D-1111-4111-8111-111111111106}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="Header Files\extraction">
+      <UniqueIdentifier>{0A1B2C3D-2222-4222-8222-222222222206}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="Header Files\core">
+      <UniqueIdentifier>{0A1B2C3D-2222-4222-8222-222222222201}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="Header Files\pipeline">
+      <UniqueIdentifier>{0A1B2C3D-2222-4222-8222-222222222202}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="Header Files\ui">
+      <UniqueIdentifier>{0A1B2C3D-2222-4222-8222-222222222203}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="Header Files\ffxiv">
+      <UniqueIdentifier>{0A1B2C3D-2222-4222-8222-222222222204}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="Header Files\integration">
+      <UniqueIdentifier>{0A1B2C3D-2222-4222-8222-222222222205}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="Documentation">
+      <UniqueIdentifier>{0A1B2C3D-3333-4333-8333-333333333301}</UniqueIdentifier>
+      <Extensions>md;txt</Extensions>
+    </Filter>
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="framework.h">
@@ -24,6 +64,147 @@
     <ClInclude Include="dllmain.h">
       <Filter>Header Files</Filter>
     </ClInclude>
+    <ClInclude Include="core\addon_state.h">
+      <Filter>Header Files\core</Filter>
+    </ClInclude>
+    <ClInclude Include="core\app_info.h">
+      <Filter>Header Files\core</Filter>
+    </ClInclude>
+    <ClInclude Include="core\diagnostics_queue.h">
+      <Filter>Header Files\core</Filter>
+    </ClInclude>
+    <ClInclude Include="core\diagnostics_worker.h">
+      <Filter>Header Files\core</Filter>
+    </ClInclude>
+    <ClInclude Include="core\display_info.h">
+      <Filter>Header Files\core</Filter>
+    </ClInclude>
+    <ClInclude Include="core\instrumentation_server.h">
+      <Filter>Header Files\core</Filter>
+    </ClInclude>
+    <ClInclude Include="core\live_state.h">
+      <Filter>Header Files\core</Filter>
+    </ClInclude>
+    <ClInclude Include="core\logging.h">
+      <Filter>Header Files\core</Filter>
+    </ClInclude>
+    <ClInclude Include="core\ops_jobs.h">
+      <Filter>Header Files\core</Filter>
+    </ClInclude>
+    <ClInclude Include="core\safe_call.h">
+      <Filter>Header Files\core</Filter>
+    </ClInclude>
+    <ClInclude Include="core\boot_sequencer.h">
+      <Filter>Header Files\core</Filter>
+    </ClInclude>
+    <ClInclude Include="core\activity_controller.h">
+      <Filter>Header Files\core</Filter>
+    </ClInclude>
+    <ClInclude Include="core\discovery_cache.h">
+      <Filter>Header Files\core</Filter>
+    </ClInclude>
+    <ClInclude Include="core\module_id.h">
+      <Filter>Header Files\core</Filter>
+    </ClInclude>
+    <ClInclude Include="core\preset_info.h">
+      <Filter>Header Files\core</Filter>
+    </ClInclude>
+    <ClInclude Include="core\settings.h">
+      <Filter>Header Files\core</Filter>
+    </ClInclude>
+    <ClInclude Include="core\worker_thread.h">
+      <Filter>Header Files\core</Filter>
+    </ClInclude>
+    <ClInclude Include="extraction\extraction_manager.h">
+      <Filter>Header Files\extraction</Filter>
+    </ClInclude>
+    <ClInclude Include="extraction\layout_discoverer.h">
+      <Filter>Header Files\extraction</Filter>
+    </ClInclude>
+    <ClInclude Include="extraction\rt_census.h">
+      <Filter>Header Files\extraction</Filter>
+    </ClInclude>
+    <ClInclude Include="extraction\srv_census.h">
+      <Filter>Header Files\extraction</Filter>
+    </ClInclude>
+    <ClInclude Include="extraction\constant_extraction.h">
+      <Filter>Header Files\extraction</Filter>
+    </ClInclude>
+    <ClInclude Include="extraction\ui_bypass.h">
+      <Filter>Header Files\extraction</Filter>
+    </ClInclude>
+    <ClInclude Include="pipeline\state_tracking.h">
+      <Filter>Header Files\pipeline</Filter>
+    </ClInclude>
+    <ClInclude Include="pipeline\descriptor_tracking.h">
+      <Filter>Header Files\pipeline</Filter>
+    </ClInclude>
+    <ClInclude Include="pipeline\dxbc_rdef.h">
+      <Filter>Header Files\pipeline</Filter>
+    </ClInclude>
+    <ClInclude Include="pipeline\constant_discovery.h">
+      <Filter>Header Files\pipeline</Filter>
+    </ClInclude>
+    <ClInclude Include="pipeline\constant_surface.h">
+      <Filter>Header Files\pipeline</Filter>
+    </ClInclude>
+    <ClInclude Include="pipeline\interesting_handle_table.h">
+      <Filter>Header Files\pipeline</Filter>
+    </ClInclude>
+    <ClInclude Include="ffxiv\known_hashes.h">
+      <Filter>Header Files\ffxiv</Filter>
+    </ClInclude>
+    <ClInclude Include="ffxiv\target_detector.h">
+      <Filter>Header Files\ffxiv</Filter>
+    </ClInclude>
+    <ClInclude Include="integration\rest_detector.h">
+      <Filter>Header Files\integration</Filter>
+    </ClInclude>
+    <ClInclude Include="pipeline\command_list_state.h">
+      <Filter>Header Files\pipeline</Filter>
+    </ClInclude>
+    <ClInclude Include="pipeline\event_log.h">
+      <Filter>Header Files\pipeline</Filter>
+    </ClInclude>
+    <ClInclude Include="pipeline\event_metrics.h">
+      <Filter>Header Files\pipeline</Filter>
+    </ClInclude>
+    <ClInclude Include="pipeline\event_router.h">
+      <Filter>Header Files\pipeline</Filter>
+    </ClInclude>
+    <ClInclude Include="pipeline\frame_budget.h">
+      <Filter>Header Files\pipeline</Filter>
+    </ClInclude>
+    <ClInclude Include="pipeline\frame_stats.h">
+      <Filter>Header Files\pipeline</Filter>
+    </ClInclude>
+    <ClInclude Include="pipeline\hash_overrides.h">
+      <Filter>Header Files\pipeline</Filter>
+    </ClInclude>
+    <ClInclude Include="pipeline\jobs.h">
+      <Filter>Header Files\pipeline</Filter>
+    </ClInclude>
+    <ClInclude Include="pipeline\pipeline_state.h">
+      <Filter>Header Files\pipeline</Filter>
+    </ClInclude>
+    <ClInclude Include="pipeline\resolution_pipeline.h">
+      <Filter>Header Files\pipeline</Filter>
+    </ClInclude>
+    <ClInclude Include="pipeline\sha256.h">
+      <Filter>Header Files\pipeline</Filter>
+    </ClInclude>
+    <ClInclude Include="pipeline\shader_hash.h">
+      <Filter>Header Files\pipeline</Filter>
+    </ClInclude>
+    <ClInclude Include="pipeline\shader_manager.h">
+      <Filter>Header Files\pipeline</Filter>
+    </ClInclude>
+    <ClInclude Include="pipeline\shader_profile.h">
+      <Filter>Header Files\pipeline</Filter>
+    </ClInclude>
+    <ClInclude Include="ui\overlay.h">
+      <Filter>Header Files\ui</Filter>
+    </ClInclude>
   </ItemGroup>
   <ItemGroup>
     <ClCompile Include="dllmain.cpp">
@@ -32,8 +213,143 @@
     <ClCompile Include="pch.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
+    <ClCompile Include="core\addon_state.cpp">
+      <Filter>Source Files\core</Filter>
+    </ClCompile>
+    <ClCompile Include="core\app_info.cpp">
+      <Filter>Source Files\core</Filter>
+    </ClCompile>
+    <ClCompile Include="core\diagnostics_worker.cpp">
+      <Filter>Source Files\core</Filter>
+    </ClCompile>
+    <ClCompile Include="core\display_info.cpp">
+      <Filter>Source Files\core</Filter>
+    </ClCompile>
+    <ClCompile Include="core\instrumentation_server.cpp">
+      <Filter>Source Files\core</Filter>
+    </ClCompile>
+    <ClCompile Include="core\live_state.cpp">
+      <Filter>Source Files\core</Filter>
+    </ClCompile>
+    <ClCompile Include="core\logging.cpp">
+      <Filter>Source Files\core</Filter>
+    </ClCompile>
+    <ClCompile Include="core\ops_jobs.cpp">
+      <Filter>Source Files\core</Filter>
+    </ClCompile>
+    <ClCompile Include="core\safe_call.cpp">
+      <Filter>Source Files\core</Filter>
+    </ClCompile>
+    <ClCompile Include="core\boot_sequencer.cpp">
+      <Filter>Source Files\core</Filter>
+    </ClCompile>
+    <ClCompile Include="core\activity_controller.cpp">
+      <Filter>Source Files\core</Filter>
+    </ClCompile>
+    <ClCompile Include="core\discovery_cache.cpp">
+      <Filter>Source Files\core</Filter>
+    </ClCompile>
+    <ClCompile Include="core\module_id.cpp">
+      <Filter>Source Files\core</Filter>
+    </ClCompile>
+    <ClCompile Include="core\preset_info.cpp">
+      <Filter>Source Files\core</Filter>
+    </ClCompile>
+    <ClCompile Include="core\settings.cpp">
+      <Filter>Source Files\core</Filter>
+    </ClCompile>
+    <ClCompile Include="core\worker_thread.cpp">
+      <Filter>Source Files\core</Filter>
+    </ClCompile>
+    <ClCompile Include="extraction\extraction_manager.cpp">
+      <Filter>Source Files\extraction</Filter>
+    </ClCompile>
+    <ClCompile Include="extraction\layout_discoverer.cpp">
+      <Filter>Source Files\extraction</Filter>
+    </ClCompile>
+    <ClCompile Include="extraction\rt_census.cpp">
+      <Filter>Source Files\extraction</Filter>
+    </ClCompile>
+    <ClCompile Include="extraction\srv_census.cpp">
+      <Filter>Source Files\extraction</Filter>
+    </ClCompile>
+    <ClCompile Include="extraction\constant_extraction.cpp">
+      <Filter>Source Files\extraction</Filter>
+    </ClCompile>
+    <ClCompile Include="extraction\ui_bypass.cpp">
+      <Filter>Source Files\extraction</Filter>
+    </ClCompile>
+    <ClCompile Include="pipeline\state_tracking.cpp">
+      <Filter>Source Files\pipeline</Filter>
+    </ClCompile>
+    <ClCompile Include="pipeline\descriptor_tracking.cpp">
+      <Filter>Source Files\pipeline</Filter>
+    </ClCompile>
+    <ClCompile Include="pipeline\dxbc_rdef.cpp">
+      <Filter>Source Files\pipeline</Filter>
+    </ClCompile>
+    <ClCompile Include="pipeline\constant_discovery.cpp">
+      <Filter>Source Files\pipeline</Filter>
+    </ClCompile>
+    <ClCompile Include="ffxiv\known_hashes.cpp">
+      <Filter>Source Files\ffxiv</Filter>
+    </ClCompile>
+    <ClCompile Include="ffxiv\target_detector.cpp">
+      <Filter>Source Files\ffxiv</Filter>
+    </ClCompile>
+    <ClCompile Include="integration\rest_detector.cpp">
+      <Filter>Source Files\integration</Filter>
+    </ClCompile>
+    <ClCompile Include="pipeline\event_log.cpp">
+      <Filter>Source Files\pipeline</Filter>
+    </ClCompile>
+    <ClCompile Include="pipeline\event_metrics.cpp">
+      <Filter>Source Files\pipeline</Filter>
+    </ClCompile>
+    <ClCompile Include="pipeline\event_router.cpp">
+      <Filter>Source Files\pipeline</Filter>
+    </ClCompile>
+    <ClCompile Include="pipeline\frame_budget.cpp">
+      <Filter>Source Files\pipeline</Filter>
+    </ClCompile>
+    <ClCompile Include="pipeline\frame_stats.cpp">
+      <Filter>Source Files\pipeline</Filter>
+    </ClCompile>
+    <ClCompile Include="pipeline\hash_overrides.cpp">
+      <Filter>Source Files\pipeline</Filter>
+    </ClCompile>
+    <ClCompile Include="pipeline\jobs.cpp">
+      <Filter>Source Files\pipeline</Filter>
+    </ClCompile>
+    <ClCompile Include="pipeline\pipeline_state.cpp">
+      <Filter>Source Files\pipeline</Filter>
+    </ClCompile>
+    <ClCompile Include="pipeline\resolution_pipeline.cpp">
+      <Filter>Source Files\pipeline</Filter>
+    </ClCompile>
+    <ClCompile Include="pipeline\sha256.cpp">
+      <Filter>Source Files\pipeline</Filter>
+    </ClCompile>
+    <ClCompile Include="pipeline\shader_hash.cpp">
+      <Filter>Source Files\pipeline</Filter>
+    </ClCompile>
+    <ClCompile Include="pipeline\shader_manager.cpp">
+      <Filter>Source Files\pipeline</Filter>
+    </ClCompile>
+    <ClCompile Include="pipeline\shader_profile.cpp">
+      <Filter>Source Files\pipeline</Filter>
+    </ClCompile>
+    <ClCompile Include="ui\overlay.cpp">
+      <Filter>Source Files\ui</Filter>
+    </ClCompile>
   </ItemGroup>
   <ItemGroup>
     <None Include="vcpkg.json" />
+    <None Include="docs\plans\ffxiv-layered-resolution.md">
+      <Filter>Documentation</Filter>
+    </None>
+    <None Include="docs\probes\albedo_hunt.fx">
+      <Filter>Documentation</Filter>
+    </None>
   </ItemGroup>
 </Project>
