@@ -1854,6 +1854,85 @@ InstrumentationServer::InstrumentationServer(InstrumentationSettings settings)
         send_json(res, {{"ok", true}, {"enabled", on}});
     });
 
+    // v0.17.4 — configurable bypass trigger (group set, event kind, target RTV).
+    // GET returns current config; POST sets any subset (omitted fields preserved).
+    //
+    // Body shape:
+    //   {
+    //     "trigger_groups": ["UI", "UI_2", ...],   // group names from ffxiv::GroupId
+    //     "trigger_event":  "draw" | "bind_render_target",
+    //     "target":         "back_buffer" | "current_rtv_slot_0"
+    //   }
+    svr.Get("/api/v1/extraction/ui-bypass/config",
+            [](const httplib::Request&, httplib::Response& res) {
+        const auto s = extraction::ui_bypass().snapshot();
+        nlohmann::json groups = nlohmann::json::array();
+        for (int g = 1; g < static_cast<int>(ffxiv::GroupId::Count); ++g) {
+            if (s.trigger_groups_mask & (1u << g)) {
+                groups.push_back(ffxiv::group_name(static_cast<ffxiv::GroupId>(g)));
+            }
+        }
+        nlohmann::json all_groups = nlohmann::json::array();
+        for (int g = 1; g < static_cast<int>(ffxiv::GroupId::Count); ++g) {
+            all_groups.push_back(ffxiv::group_name(static_cast<ffxiv::GroupId>(g)));
+        }
+        send_json(res, {
+            {"trigger_groups",  groups},
+            {"trigger_event",   extraction::bypass_trigger_event_name(s.trigger_event)},
+            {"target",          extraction::bypass_target_name(s.target)},
+            {"trigger_groups_mask", s.trigger_groups_mask},
+            {"available_groups", all_groups},
+            {"available_trigger_events", nlohmann::json::array({"draw","bind_render_target"})},
+            {"available_targets",        nlohmann::json::array({"back_buffer","current_rtv_slot_0"})},
+        });
+    });
+    svr.Post("/api/v1/extraction/ui-bypass/config",
+             [](const httplib::Request& req, httplib::Response& res) {
+        nlohmann::json j;
+        try {
+            if (!req.body.empty()) j = nlohmann::json::parse(req.body);
+        } catch (const std::exception& e) {
+            send_error(res, 400, std::string("invalid body: ") + e.what());
+            return;
+        }
+        if (j.contains("trigger_groups") && j["trigger_groups"].is_array()) {
+            uint32_t mask = 0;
+            for (const auto& g : j["trigger_groups"]) {
+                if (!g.is_string()) continue;
+                const std::string name = g.get<std::string>();
+                for (int gi = 1; gi < static_cast<int>(ffxiv::GroupId::Count); ++gi) {
+                    if (name == ffxiv::group_name(static_cast<ffxiv::GroupId>(gi))) {
+                        mask |= (1u << gi);
+                        break;
+                    }
+                }
+            }
+            extraction::ui_bypass().set_trigger_groups_bitmask(mask);
+        }
+        if (j.contains("trigger_event") && j["trigger_event"].is_string()) {
+            extraction::ui_bypass().set_trigger_event(
+                extraction::parse_bypass_trigger_event(j["trigger_event"].get<std::string>()));
+        }
+        if (j.contains("target") && j["target"].is_string()) {
+            extraction::ui_bypass().set_target(
+                extraction::parse_bypass_target(j["target"].get<std::string>()));
+        }
+        // Echo back the resulting config for confirmation.
+        const auto s = extraction::ui_bypass().snapshot();
+        nlohmann::json groups = nlohmann::json::array();
+        for (int g = 1; g < static_cast<int>(ffxiv::GroupId::Count); ++g) {
+            if (s.trigger_groups_mask & (1u << g)) {
+                groups.push_back(ffxiv::group_name(static_cast<ffxiv::GroupId>(g)));
+            }
+        }
+        send_json(res, {
+            {"ok", true},
+            {"trigger_groups", groups},
+            {"trigger_event",  extraction::bypass_trigger_event_name(s.trigger_event)},
+            {"target",         extraction::bypass_target_name(s.target)},
+        });
+    });
+
     // ----- Phase 6: probe configuration (point a probe semantic at any RT) -----
 
     // GET /api/v1/extraction/probe — current probe configuration + status

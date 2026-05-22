@@ -80,10 +80,17 @@ struct __declspec(uuid("4F7E5A6B-1234-5678-9ABC-DEF012345678")) CommandListState
     float                        depth_bias_clamp = 0.0f;
     float                        depth_bias_slope_scaled = 0.0f;
 
-    // Used by extraction/ui_bypass to ensure render_effects fires at most
-    // once per frame, even if multiple UI-group draws happen. Reset on
-    // reset_command_list (the per-frame boundary for cmd_list reuse).
-    bool                         rendered_effects_this_frame = false;
+    // v0.17.2 — used by extraction/ui_bypass to ensure render_effects
+    // fires at most once per frame, even if multiple UI-group draws
+    // happen. PREVIOUSLY this was a `bool rendered_effects_this_frame`
+    // reset via `reset_command_list` — but FFXIV's render path never
+    // resets cmd_lists (init/destroy each frame instead). The flag stuck
+    // `true` on long-lived cmd_lists (notably the immediate context),
+    // killing bypass after the first 1-2 triggers per session. Replaced
+    // with the present-frame index: the bypass checks
+    // `last_trigger_frame == current_frame` and updates it on trigger.
+    // No reset needed — frame index advances every present.
+    uint64_t                     last_trigger_frame = 0;
 
     void reset() {
         active_ps_hash = kUnknownHash;
@@ -104,7 +111,7 @@ struct __declspec(uuid("4F7E5A6B-1234-5678-9ABC-DEF012345678")) CommandListState
         front_stencil_ref = 0;
         back_stencil_ref = 0;
         depth_bias = depth_bias_clamp = depth_bias_slope_scaled = 0.0f;
-        rendered_effects_this_frame = false;
+        last_trigger_frame = 0;
     }
 };
 

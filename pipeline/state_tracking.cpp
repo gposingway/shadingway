@@ -3,8 +3,6 @@
 #include "pch.h"
 #include "state_tracking.h"
 
-#include "descriptor_tracking.h"
-
 #include <cstring>
 
 namespace shadingway::pipeline::state_tracking {
@@ -61,23 +59,34 @@ void apply(reshade::api::command_list* cmd_list, const StateSnapshot& snap) {
     }
 
     // ── 5. Descriptor tables per stage ─────────────────────────────
-    // For each stage with a captured layout, walk the root-parameter slots
-    // and re-bind any non-null descriptor_table. The layout MUST NOT be
-    // {0} — DX11's emulation dereferences the layout handle internally
-    // and crashes with ACCESS_VIOLATION otherwise (v0.16.1 → v0.16.2 fix).
-    // If we never captured a layout for a stage (no bind_descriptor_tables
-    // or push_descriptors fired for it), we skip — the apply is best-effort.
-    for (std::size_t stage_idx = 0; stage_idx < descriptor_tracking::kStageCount; ++stage_idx) {
-        const auto stage_flag = descriptor_tracking::stage_index_to_flag(stage_idx);
-        const auto layout     = s.bound_layouts[stage_idx];
-        if (layout.handle == 0) continue;  // never observed a layout for this stage — skip restore
-        for (std::size_t root = 0; root < s.bound_tables[stage_idx].size(); ++root) {
-            const auto& tbl = s.bound_tables[stage_idx][root];
-            if (tbl.handle == 0) continue;
-            cmd_list->bind_descriptor_tables(stage_flag, layout,
-                                            static_cast<uint32_t>(root), 1, &tbl);
-        }
-    }
+    // INTENTIONALLY SKIPPED in v0.17.3.
+    //
+    // Field-validated finding: this loop was the source of every UI Bypass
+    // ACCESS_VIOLATION since v0.16.1. The `bound_tables[stage][rp]` entries
+    // we'd be binding back are SYNTHETIC table handles synthesized in
+    // event_router::on_push_descriptors as
+    //   `(cmd_list_addr) ^ (layout_param << 48) ^ (stage_idx << 56)`
+    // — not real DX11 descriptor_table pointers. DX11's ReShade emulator
+    // dereferences the handle internally as an ID3D11* object → SEH.
+    //
+    // Why skipping is safe for FFXIV's DX11 path: the game calls
+    // CSSetShaderResources / PSSetShaderResources before EVERY draw that
+    // uses different descriptors, which fires push_descriptors at our
+    // event hooks. The next game-side draw will rebind whatever descriptors
+    // it needs naturally. ReShade's render_effects also touches its own
+    // descriptors via its internal command list machinery, not by stomping
+    // ours.
+    //
+    // If a draw happens BETWEEN our render_effects and the game's next
+    // CSSetShaderResources that depends on its previous descriptors, those
+    // descriptors are still in DX11's slots from before render_effects
+    // (the DX11 emulation layer doesn't unbind them). The game's draws
+    // are unaffected.
+    //
+    // The right long-term fix per docs/PHILOSOPHY.md is to capture each
+    // push_descriptors call's actual data and replay via push_descriptors
+    // (REST's pattern, principle #3 from the UI Bypass harvest). For now,
+    // skipping is the cheap correctness fix.
 
     // ── 6. Dynamic state ───────────────────────────────────────────
     {

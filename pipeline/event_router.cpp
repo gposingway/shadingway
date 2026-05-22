@@ -237,6 +237,21 @@ void on_bind_render_targets_and_depth_stencil(command_list* cmd_list, uint32_t c
     state->depth_stencil = dsv;
     });
 
+    // v0.17.4 — bind_render_target-event bypass trigger path.
+    // Mirrors the on_draw classification: if the bound pixel shader has
+    // a known group, give the bypass a chance to fire on this RT-bind
+    // event. UiBypass internally checks trigger_event() and short-circuits
+    // when configured for the Draw path instead.
+    if (auto* state2 = cmd_list->get_private_data<CommandListState>();
+        state2 != nullptr && state2->active_ps_hash != kUnknownHash) {
+        const auto group = ::shadingway::pipeline::resolve_pixel(state2->active_ps_hash);
+        if (group != ffxiv::GroupId::None) {
+            ::shadingway::core::safe_call(::shadingway::core::modules::kUiBypass, [&]() {
+                extraction::ui_bypass().note_bind_rt_with_classified_group(cmd_list, group);
+            });
+        }
+    }
+
     // RT census (Phase 6 / albedo hunt). Off by default — only pays the
     // resolve-+-descriptor-query cost when explicitly enabled by the user.
     // Isolated module — failures here disable only RT census, not the
