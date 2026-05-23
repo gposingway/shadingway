@@ -441,3 +441,60 @@ shaders by delta, tag, train, observe. No game restart in any of
 this. The whole bootstrap from "no DECALS_WATER" to "5 surfaces
 live with the new group capturing" took ~5 minutes of API
 interaction.
+
+### v0.30.14 — MOTIONVECTORS compute-UAV path — 6 of 6 live
+
+Closed the last surface gap. The compute path mirrors the pixel
+path's architecture, just routed through descriptor pushes instead
+of bound render targets.
+
+Plumbing:
+- `SemanticEntry` gains `cs_uav_slot` (-1 = N/A). MOTIONVECTORS
+  registered as (group=MotionVectors, rt_index=-1, cs_uav_slot=0)
+  per v0.22's notes.
+- `CmdListState` gains `cs_uavs[8]` (DX11 max) + cs_uav_max_slot.
+- New `on_push_descriptors` event handler filters to compute-stage
+  + UAV descriptor types and stashes resource_views by slot.
+- `on_dispatch` resolves the active CS handle's group via
+  `pipeline_group()`, forwards `(cmd_list, group, cs_uavs[], slot_max)`
+  to publishing_service.observe_dispatch on classified hits.
+- `PublishingService::observe_dispatch` — symmetric to observe_draw.
+  Iterates the table for entries with `cs_uav_slot >= 0`, copies
+  the underlying resource into our owned texture, publishes the SRV
+  under the semantic name. The `copy_resource` is recorded BEFORE
+  the dispatch on the GPU timeline so we capture frame N-1 (~16ms
+  stale at 60Hz, invisible).
+- First-dispatch diagnostic: when a compute group first hits
+  observe_dispatch, the full UAV slot map (slot → WxH) is logged
+  once so we can confirm the right slot. Silent after the first
+  hit per group.
+
+Live boot result, Costa del Sol, after relaunch:
+```
+seq=19 first dispatch for MotionVectors — UAV slots: s0=3840x2160
+seq=20 bound 'MOTIONVECTORS'  to ReShade (3840x2160, compute UAV)
+seq=21 bound 'NORMALS'        to ReShade (3840x2160)
+seq=22 bound 'DECALS'         to ReShade (3840x2160)
+seq=23 bound 'ALBEDO'         to ReShade (3840x2160)
+seq=24 bound 'MATERIAL'       to ReShade (3840x2160)
+seq=25 bound 'DECALS_WATER'   to ReShade (3840x2160)
+```
+
+Slot 0 was correct on the first guess. Single bind per surface for
+the entire session.
+
+Final state after ~17k frames:
+- NORMALS: 334k captures
+- ALBEDO + DECALS: 310k each (same draws)
+- MATERIAL: 20k
+- DECALS_WATER: 4.7k
+- MOTIONVECTORS: 14.4k
+- total_bindings_published = 6 (exact)
+- skipped_shape_mismatch = 20685 (gate active)
+
+**All 6 engine textures now publishing.** The v0.30 DDD rebuild
+matches v0.22's surface coverage on FFXIV 7.5, achieved entirely
+through API-driven bootstrap rather than baked-in CRC32 tables. The
+state file carries everything needed for future sessions to skip
+straight to publishing — manual tags, derived signatures, classified
+shaders all survive launches.
