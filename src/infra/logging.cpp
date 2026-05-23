@@ -1,6 +1,6 @@
 // shadingway/core/logging.cpp
 
-#include "../pch.h"
+#include "pch.h"
 #include "logging.h"
 
 #include <array>

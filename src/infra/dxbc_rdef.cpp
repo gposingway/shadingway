@@ -61,7 +61,7 @@
 //   [20..23] uint32 bind_point      (the slot we want for CBs!)
 //   [24..27] uint32 bind_count
 
-#include "../pch.h"
+#include "pch.h"
 #include "dxbc_rdef.h"
 
 #include <cstring>

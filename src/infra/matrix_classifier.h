@@ -36,7 +36,7 @@
 #include <string>
 #include <vector>
 
-namespace shadingway::extraction {
+namespace shadingway::infra {
 
 // Maximum matrix dimensions supported. 4x4 covers every standard camera
 // matrix. 4x3 / 3x4 are auto-promoted to 4x4 with the missing row/col
@@ -155,4 +155,4 @@ StructuralTags compute_tags(const ShapeFingerprint& fp);
 //          like view vs view-inverse)
 float fingerprint_similarity(const ShapeFingerprint& a, const ShapeFingerprint& b);
 
-} // namespace shadingway::extraction
+} // namespace shadingway::infra

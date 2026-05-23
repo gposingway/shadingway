@@ -1,6 +1,6 @@
 // shadingway/pipeline/sha256.cpp
 
-#include "../pch.h"
+#include "pch.h"
 #include "sha256.h"
 
 #include <Windows.h>

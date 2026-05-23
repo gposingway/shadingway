@@ -5,7 +5,7 @@
 // create_resource_view, then upload via update_texture_region. Atlas is
 // 384 x 24 RGBA8, ~36 KB on the GPU, uploaded once at init.
 // ---------------------------------------------
-#include "../pch.h"
+#include "pch.h"
 #include "icon_atlas.h"
 #include "../infra/logging.h"
 

@@ -8,7 +8,7 @@
 // the same table for shader bytecode hashing. We compute the exact same hash
 // so that values in REST-FFXIV's INI (e.g., 367008326) match ours bit-for-bit.
 
-#include "../pch.h"
+#include "pch.h"
 #include "shader_hash.h"
 
 namespace shadingway::pipeline {

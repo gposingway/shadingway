@@ -1,12 +1,12 @@
 // shadingway/extraction/matrix_classifier.cpp
 
-#include "../pch.h"
+#include "pch.h"
 #include "matrix_classifier.h"
 
 #include <algorithm>
 #include <cmath>
 
-namespace shadingway::extraction {
+namespace shadingway::infra {
 
 namespace {
 
@@ -364,4 +364,4 @@ float fingerprint_similarity(const ShapeFingerprint& a, const ShapeFingerprint& 
     return std::clamp(tag_score + struct_score + var_score, 0.0f, 1.0f);
 }
 
-} // namespace shadingway::extraction
+} // namespace shadingway::infra

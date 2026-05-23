@@ -34,7 +34,7 @@
 // OSG5/ISG1/OSG1 add a leading uint32 "stream" field per element (28 bytes)
 // and OSG1 adds another trailing uint32 - we detect by chunk-size division.
 
-#include "../pch.h"
+#include "pch.h"
 #include "dxbc.h"
 
 #include <cstring>

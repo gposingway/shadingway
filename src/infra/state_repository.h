@@ -1,0 +1,82 @@
+// shadingway/src/infra/state_repository.h
+//
+// Single-file persistence layer + in-memory home for the three
+// aggregates (Shader, Surface, Session). Replaces the seven JSON files
+// + the multi-registry pattern of v0.22.
+//
+// On-disk artifact: shadingway-state.json. Atomic snapshot written on
+// graceful shutdown and on demand; read on addon startup.
+//
+// Thread-safety: each aggregate's mutable methods take the
+// repository's mutex briefly. Snapshot reads return value copies — no
+// shared mutable references escape.
+
+#pragma once
+
+#include "../domain/session.h"
+#include "../domain/shader.h"
+#include "../domain/surface.h"
+
+#include <filesystem>
+#include <functional>
+#include <mutex>
+#include <optional>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+namespace shadingway::infra {
+
+class StateRepository {
+public:
+    // ── Lifecycle ──
+
+    // Load shadingway-state.json from the addon directory. If absent,
+    // initialise empty. Idempotent; safe to re-call after a hot edit.
+    void load();
+
+    // Atomic write to disk.
+    bool save() const;
+
+    // Persistence file path (resolved at first access).
+    std::filesystem::path file_path() const;
+
+    // ── Session ──
+
+    domain::Session session() const;
+    void mutate_session(const std::function<void(domain::Session&)>& fn);
+
+    // ── Shader repository ──
+
+    // Upsert by ShaderId. Returns true if a new Shader was created.
+    bool create_or_update_shader(const domain::ShaderId& id,
+                                 const std::function<void(domain::Shader&)>& init);
+
+    std::optional<domain::Shader> find_shader_by_sha(const pipeline::Sha256Digest& sha) const;
+    std::optional<domain::Shader> find_shader_by_crc(uint32_t crc, bool is_compute) const;
+    std::vector<domain::Shader>   list_shaders(std::optional<domain::ShaderGroup> filter = std::nullopt) const;
+
+    std::size_t shader_count() const;
+    void clear_shaders();
+
+    // ── Surface repository ──
+
+    domain::Surface& upsert_surface(const std::string& name, domain::SurfaceKind kind);
+    std::optional<domain::Surface> find_surface(const std::string& name) const;
+    std::vector<domain::Surface>   list_surfaces() const;
+    void mutate_surface(const std::string& name,
+                        const std::function<void(domain::Surface&)>& fn);
+
+private:
+    mutable std::mutex                            mutex_;
+    domain::Session                               session_;
+    std::unordered_map<std::string, domain::Shader>  shaders_;     // keyed by hex(sha256)
+    std::unordered_map<std::string, domain::Surface> surfaces_;    // keyed by name
+
+    static std::string sha_key(const pipeline::Sha256Digest& sha);
+};
+
+// Process-wide repository. Single instance; constructed on first call.
+StateRepository& state_repository();
+
+} // namespace shadingway::infra

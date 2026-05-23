@@ -1,3 +1,4 @@
+#include "pch.h"
 // shadingway/src/infra/signature_evaluator.cpp
 
 #include "signature_evaluator.h"

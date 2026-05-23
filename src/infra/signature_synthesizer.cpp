@@ -1,3 +1,4 @@
+#include "pch.h"
 // shadingway/src/infra/signature_synthesizer.cpp
 
 #include "signature_synthesizer.h"
