@@ -312,3 +312,75 @@ via Layer-2 structural intersection, retire the INI's role.
 Two binds total across the whole session: NORMALS and MATERIAL,
 both at 3840x2160. `skipped_shape_mismatch` collects the
 format-flipped Normals draws (~2k) so the gate is observable.
+
+---
+
+## v0.30.12 + v0.30.13 — persistence + manual classify
+
+v0.22 had two escape hatches we'd simplified out: `hash_overrides`
+for manual classification by hash, and `/api/v1/extraction/probe`
+for capturing arbitrary RT slots without standard semantic table
+entries. The DDD rebuild's equivalents:
+
+- v0.30.12 — `installed_signatures` block in shadingway-state.json.
+  /training/run persists what it installs, on every save. On boot:
+  active library = hand-curated builtins (in code) + persisted
+  derived signatures (from JSON). `DELETE /api/v1/signatures/{name}`
+  retires a persisted entry; builtins are immutable from the API.
+
+- v0.30.13 — `POST/DELETE /api/v1/shaders/{sha}/classify`. Manual
+  classifications carry `ClassificationProvenance::Manual`, are
+  sticky across `/control/reclassify` (StateRepository::
+  reclassify_all gains `include_manual=false` default plus a
+  `skipped_manual` counter on the report), and persist via the
+  existing shader-classification JSON path. SHA-256-keyed (patch-
+  stable per build) instead of v0.22's CRC32 (patch-fragile).
+
+### Live bootstrap of a new group — DecalNormals from scratch
+
+Demonstrated the full architectural answer to "the seed CRC32s
+drifted" without any game restart:
+
+1. Browse None-classified, actively-bound pixel shaders via
+   `/api/v1/shaders?group=None`. Sort by bind recency. Filter by
+   `output_count == 5` — v0.22's research doc said DecalNormals is
+   a 5-RT MRT pass.
+2. Inspect 4 candidates with `/api/v1/shaders/{sha}`. Three have
+   nearly-identical shape (9 inputs: SV_POSITION + COLOR +
+   TEXCOORD0..7, 5 SV_TARGET outputs, ~8500 byte bytecode). One
+   outlier with 7 inputs.
+3. Tag all 4 as DecalNormals via POST /classify with descriptive
+   evidence strings.
+4. `/training/preview` → 4 members but only 3 true positives + 1
+   false negative (the outlier had a different input layout the
+   synthesizer couldn't fit). 206 wild positives. Confidence 0.75,
+   not acceptable.
+5. DELETE the outlier's classification. Re-preview with 3 tight
+   members: 3/3 true positives, 96 wild positives, confidence 1.0,
+   acceptable=true.
+6. `/training/run` → installs auto:DecalNormals (and re-installs
+   auto:Normals + auto:UI from earlier sessions, all idempotent on
+   `name`). State saved.
+7. `/control/reclassify` → 96 None-classified shaders newly resolve
+   to DecalNormals, 3 manual entries preserved (skipped_manual=3).
+8. Wait a couple of frames. /api/v1/surfaces now shows DECALS bound
+   with 44,555 captures and ALBEDO bound with the same count
+   (RT 0 and RT 2 of the same DecalNormals draws).
+
+Final published surface state with NORMALS + MATERIAL + DECALS +
+ALBEDO all live, single bind per surface for the entire session,
+publishing.skipped_shape_mismatch = 21043 catching the format-
+variant rejections, total_bindings_published = 4.
+
+The state file now carries: the seed-loaded Layer-1 maps, 3
+persisted derived signatures (auto:Normals, auto:UI,
+auto:DecalNormals), 3 manual DecalNormals tags, and 14,222
+classified shaders. Next launch loads all of it; no retraining
+needed.
+
+Outstanding content gaps:
+- DECALS_WATER — separate group (DecalNormalsWaterOnly), still
+  empty. Same workflow can populate it.
+- MOTIONVECTORS — compute SRV path is intentionally deferred; the
+  table entry has rt_index=-1 so observe_draw skips it cleanly.
+  Needs per-cmd_list descriptor tracking to capture.
