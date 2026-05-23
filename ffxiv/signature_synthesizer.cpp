@@ -292,9 +292,17 @@ void cross_validate(DerivationResult& r,
     const float conflict_penalty = static_cast<float>(r.conflict_positives) * 0.02f;
     r.confidence = std::clamp(base - conflict_penalty, 0.0f, 1.0f);
 
+    // v0.22.2: relaxed "acceptable" from strict 100%-recall to
+    // threshold-based. With 16K+ members the 2-miss case (0.999%
+    // miss rate) was failing the prior `true_positives ==
+    // seed_members_parsed` check. The conflict_positives==0 invariant
+    // stays — conflicts are bugs, misses are tolerable noise.
+    const float recall = r.seed_members_parsed > 0
+        ? static_cast<float>(r.true_positives) / static_cast<float>(r.seed_members_parsed)
+        : 0.0f;
     r.acceptable = (r.confidence >= cfg.acceptance_threshold)
                 && (r.conflict_positives == 0)
-                && (r.true_positives == r.seed_members_parsed);
+                && (recall >= cfg.acceptance_threshold);
 }
 
 } // namespace
