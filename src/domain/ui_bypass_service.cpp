@@ -32,6 +32,14 @@ void UiBypassService::on_destroy_runtime(reshade::api::effect_runtime* /*rt*/) {
 }
 
 void UiBypassService::push_observation(const Observation& obs) {
+    // SkippedAlreadyFired is noise — every UI draw AFTER the first
+    // each frame gets it. With ~256 UI-classified draws per frame in
+    // FFXIV the ring would fill up inside a single frame and we'd
+    // never see cross-frame patterns. The interesting decisions are:
+    // Fired (what target did we latch to?), SkippedWrongTarget
+    // (which offscreen UIs are we rejecting?), SkippedNoTarget /
+    // SkippedDisabled (edge cases).
+    if (obs.decision == Decision::SkippedAlreadyFired) return;
     std::lock_guard lock(ring_mutex_);
     ring_[ring_head_] = obs;
     ring_head_ = (ring_head_ + 1) % kRingCapacity;

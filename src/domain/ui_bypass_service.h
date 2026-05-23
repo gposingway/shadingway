@@ -112,7 +112,12 @@ public:
 private:
     void push_observation(const Observation& obs);
 
-    static constexpr std::size_t kRingCapacity = 256;
+    // 512 entries × ~1 useful entry per frame (we skip recording the
+    // "already fired this frame" noise) = ~8 seconds of debug data
+    // at 60Hz. With ~256 UI draws per frame in FFXIV the previous 256
+    // ring filled up inside ONE frame, making cross-frame debugging
+    // impossible.
+    static constexpr std::size_t kRingCapacity = 512;
 
     std::atomic<bool>                                enabled_{false};
     std::atomic<reshade::api::effect_runtime*>       runtime_{nullptr};
