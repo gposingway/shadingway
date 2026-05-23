@@ -86,6 +86,14 @@ public:
     // (single virtual call). Called once per present from reshade_bridge.
     void refresh_backbuffer_size();
 
+    // Read accessors for the cached swap-chain dimensions. Used by
+    // UiBypassService to reject UI draws whose RT 0 isn't at
+    // backbuffer resolution (preventing render_effects from firing
+    // on a tiny offscreen UI element like a name-plate or icon
+    // pre-render). Returns 0 until the first present settles.
+    uint32_t backbuffer_width()  const { return backbuffer_width_.load(std::memory_order_acquire); }
+    uint32_t backbuffer_height() const { return backbuffer_height_.load(std::memory_order_acquire); }
+
     // Set the cached publishing-mode mirror. Called from
     // composition::apply_publishing_mode whenever the session-level
     // publishing mode changes. observe_draw/observe_dispatch read this

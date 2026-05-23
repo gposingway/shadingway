@@ -436,16 +436,28 @@ bool on_draw(reshade::api::command_list* cmd_list,
     // mutex acquire.
     g_pending_draws.fetch_add(1, std::memory_order_relaxed);
 
-    // UI bypass: when the first UI-classified shader of the frame is
-    // about to draw, run ReShade's effect pipeline NOW on its bound
-    // RT 0 — so post-processing (DoF/bloom/colour) only touches the
-    // pre-UI image. The HUD then draws on top, untouched. Cheap when
-    // disabled (single atomic load + group check).
-    ::shadingway::domain::ui_bypass_service().trigger_pre_draw(
-        cmd_list, group,
-        state->render_targets.data(),
-        state->render_target_count,
-        current_frame());
+    // UI bypass: when a UI-classified shader is about to draw, the
+    // service decides whether to fire render_effects on its bound
+    // RT 0 (gated to once per frame on backbuffer-resolution targets).
+    // We pass the pipeline handle + SHA so its observation ring can
+    // record exactly which shader / which target each decision was
+    // made against — that's how we debug live via
+    // /api/v1/ui-bypass/observations.
+    if (group == domain::ShaderGroup::UI) {
+        ::shadingway::pipeline::Sha256Digest sha{};
+        // Cheap shared_lock; we already pay one for pipeline_group_and_note
+        // so this is roughly free in cache terms.
+        if (const auto id = lookup_pipeline_id(state->active_ps_handle); id.has_value()) {
+            sha = id->sha256;
+        }
+        ::shadingway::domain::ui_bypass_service().trigger_pre_draw(
+            cmd_list, group,
+            state->active_ps_handle,
+            sha,
+            state->render_targets.data(),
+            state->render_target_count,
+            current_frame());
+    }
 
     ::shadingway::domain::publishing_service().observe_draw(
         cmd_list, group,

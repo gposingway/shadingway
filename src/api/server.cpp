@@ -517,10 +517,50 @@ void register_routes(httplib::Server& svr) {
     svr.Get("/api/v1/ui-bypass", [](const httplib::Request&, httplib::Response& res) {
         const auto s = domain::ui_bypass_service().stats();
         send_json(res, {
-            {"enabled",            s.enabled},
-            {"runtime_attached",   s.runtime_attached},
-            {"triggers_total",     s.triggers_total},
-            {"last_trigger_frame", s.last_trigger_frame},
+            {"enabled",              s.enabled},
+            {"runtime_attached",     s.runtime_attached},
+            {"triggers_total",       s.triggers_total},
+            {"last_trigger_frame",   s.last_trigger_frame},
+            {"last_target_width",    s.last_target_width},
+            {"last_target_height",   s.last_target_height},
+            {"skipped_wrong_target", s.skipped_wrong_target},
+            {"last_skipped_width",   s.last_skipped_width},
+            {"last_skipped_height",  s.last_skipped_height},
+        });
+    });
+
+    // Observation ring — every UI-classified draw the bridge dispatches
+    // to UiBypassService is captured here with the shader SHA, the
+    // bound RT 0 dimensions/format, and the decision the service made.
+    // Optional ?limit=N (default 64, max 256, ring capacity).
+    //
+    // Read most-recent-first. Use this to debug "effects disappear in
+    // some scenes": correlate `decision` and `rt_*` for UI draws
+    // around the moment effects vanished.
+    svr.Get("/api/v1/ui-bypass/observations",
+            [](const httplib::Request& req, httplib::Response& res) {
+        std::size_t limit = 64;
+        if (req.has_param("limit")) {
+            try { limit = std::stoul(req.get_param_value("limit")); } catch (...) {}
+        }
+        if (limit > 256) limit = 256;
+
+        const auto obs = domain::ui_bypass_service().recent_observations(limit);
+        nlohmann::json arr = nlohmann::json::array();
+        for (const auto& o : obs) {
+            arr.push_back({
+                {"frame",           o.frame},
+                {"pipeline_handle", o.pipeline_handle},
+                {"sha256",          ::shadingway::pipeline::to_hex(o.sha)},
+                {"rt_width",        o.rt_width},
+                {"rt_height",       o.rt_height},
+                {"rt_format",       o.rt_format},
+                {"decision",        domain::UiBypassService::decision_name(o.decision)},
+            });
+        }
+        send_json(res, {
+            {"count", arr.size()},
+            {"items", arr},
         });
     });
 
@@ -1071,6 +1111,7 @@ void register_routes(httplib::Server& svr) {
                 "POST   /api/v1/publishing/reset",
                 "GET    /api/v1/publishing",
                 "GET    /api/v1/ui-bypass    (toggle via PUT /api/v1/config ui_bypass_enabled)",
+                "GET    /api/v1/ui-bypass/observations[?limit=64]  (debug ring: last N UI-group draws + decisions)",
                 "GET    /api/v1/control",
                 "POST   /api/v1/control/enable",
                 "POST   /api/v1/control/disable",
