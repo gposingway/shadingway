@@ -366,6 +366,101 @@ void register_routes(httplib::Server& svr) {
         send_json(res, doc);
     });
 
+    // Manual classification. Tag a shader with a group name; sets
+    // provenance=Manual which is sticky across /control/reclassify
+    // until DELETEd. Use this to bootstrap groups whose Layer-1 seed
+    // hashes have drifted (e.g. DecalNormals on FFXIV 7.5 with the
+    // 2024 INI). Once you've tagged ≥3 shaders for a group,
+    // /training/run can derive a structural signature from them.
+    //
+    // Body: {"group": "DecalNormals", "evidence": "manual: ..."}
+    // Evidence is optional; defaults to "manual classification via API".
+    // Persists to shadingway-state.json on the next save.
+    svr.Post(R"(/api/v1/shaders/([0-9a-fA-F]{64})/classify)",
+             [](const httplib::Request& req, httplib::Response& res) {
+        ::shadingway::pipeline::Sha256Digest sha;
+        if (!::shadingway::pipeline::from_hex(req.matches[1].str(), sha)) {
+            send_error(res, 400, "invalid sha256 hex"); return;
+        }
+        nlohmann::json body;
+        try { body = nlohmann::json::parse(req.body); }
+        catch (const std::exception& e) {
+            send_error(res, 400, std::string("invalid JSON: ") + e.what()); return;
+        }
+        if (!body.is_object() || !body.contains("group") || !body["group"].is_string()) {
+            send_error(res, 400, "body must be {\"group\":\"<GroupName>\", \"evidence\"?:\"...\"}");
+            return;
+        }
+        const auto group_opt = domain::parse_group(body["group"].get<std::string>());
+        if (!group_opt.has_value()) {
+            send_error(res, 400, "unknown group name; see ShaderGroup enum"); return;
+        }
+        const auto existing = infra::state_repository().find_shader_by_sha(sha);
+        if (!existing.has_value()) { send_error(res, 404, "no shader with that sha"); return; }
+
+        domain::Classification c;
+        c.group       = *group_opt;
+        c.provenance  = domain::ClassificationProvenance::Manual;
+        c.confidence  = 1.0f;
+        c.evidence    = body.value("evidence", std::string("manual classification via API"));
+
+        domain::ShaderId id{};
+        id.sha256     = sha;
+        id.crc32      = existing->id().crc32;
+        id.is_compute = existing->id().is_compute;
+
+        infra::state_repository().create_or_update_shader(id,
+            [&](domain::Shader& s) { s.set_classification(c); });
+        infra::state_repository().save();
+
+        const auto updated = infra::state_repository().find_shader_by_sha(sha);
+        send_json(res, {
+            {"shader",     to_json(*updated)},
+            {"persisted",  true},
+            {"note",       "Manual provenance — sticky across /control/reclassify"},
+        });
+    });
+
+    // Clear a manual classification. Re-runs auto classification
+    // (Layer-1 seed → Layer-2 signature) against the shader so it
+    // falls back to whatever the current rules say. Useful when you
+    // mistagged something or want to test whether a newly-derived
+    // signature picks it up automatically.
+    svr.Delete(R"(/api/v1/shaders/([0-9a-fA-F]{64})/classify)",
+               [](const httplib::Request& req, httplib::Response& res) {
+        ::shadingway::pipeline::Sha256Digest sha;
+        if (!::shadingway::pipeline::from_hex(req.matches[1].str(), sha)) {
+            send_error(res, 400, "invalid sha256 hex"); return;
+        }
+        const auto existing = infra::state_repository().find_shader_by_sha(sha);
+        if (!existing.has_value()) { send_error(res, 404, "no shader with that sha"); return; }
+        if (existing->classification().provenance != domain::ClassificationProvenance::Manual) {
+            send_json(res, {
+                {"shader",  to_json(*existing)},
+                {"removed", false},
+                {"note",    "shader is not manually classified; nothing to clear"},
+            });
+            return;
+        }
+        const auto& cs = domain::classification_service();
+        const auto fresh = cs.classify(existing->id(), existing->features());
+
+        domain::ShaderId id{};
+        id.sha256     = sha;
+        id.crc32      = existing->id().crc32;
+        id.is_compute = existing->id().is_compute;
+        infra::state_repository().create_or_update_shader(id,
+            [&](domain::Shader& s) { s.set_classification(fresh); });
+        infra::state_repository().save();
+
+        const auto updated = infra::state_repository().find_shader_by_sha(sha);
+        send_json(res, {
+            {"shader",    to_json(*updated)},
+            {"removed",   true},
+            {"new_group", domain::group_name(fresh.group)},
+        });
+    });
+
     // ── Surfaces ──
     svr.Get("/api/v1/surfaces", [](const httplib::Request&, httplib::Response& res) {
         const auto items = infra::state_repository().list_surfaces();
@@ -746,6 +841,7 @@ void register_routes(httplib::Server& svr) {
             {"changed_provenance", rep.changed_provenance},
             {"resolved_now",       rep.resolved_now},
             {"resolved_before",    rep.resolved_before},
+            {"skipped_manual",     rep.skipped_manual},
         });
     });
 
@@ -895,6 +991,8 @@ void register_routes(httplib::Server& svr) {
                 "GET    /api/v1/session",
                 "GET    /api/v1/shaders[?group=&limit=]",
                 "GET    /api/v1/shaders/{sha256}",
+                "POST   /api/v1/shaders/{sha256}/classify    (body: {\"group\":\"<Name>\",\"evidence\"?:\"...\"})",
+                "DELETE /api/v1/shaders/{sha256}/classify    (clear manual, re-run auto)",
                 "GET    /api/v1/surfaces",
                 "GET    /api/v1/surfaces/{name}",
                 "GET    /api/v1/config",

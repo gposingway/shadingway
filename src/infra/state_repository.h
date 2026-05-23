@@ -78,10 +78,16 @@ public:
         std::size_t changed_provenance = 0;
         std::size_t resolved_now       = 0;  // None → some group
         std::size_t resolved_before    = 0;  // some group → None
+        std::size_t skipped_manual     = 0;  // preserved Manual entries
     };
+    // `include_manual=true` overrides the Manual-preservation guard,
+    // letting auto classification replace user-tagged shaders. Default
+    // is false: manual tags are sticky until DELETEd, which is the
+    // behaviour users want when iterating with /shaders/{sha}/classify.
     ReclassifyReport reclassify_all(
         const std::function<domain::Classification(
-            const domain::ShaderId&, const domain::DxbcFeatures&)>& classifier);
+            const domain::ShaderId&, const domain::DxbcFeatures&)>& classifier,
+        bool include_manual = false);
 
     // ── Persisted Layer-2 signatures ──
     //

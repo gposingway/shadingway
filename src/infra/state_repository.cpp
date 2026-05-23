@@ -501,12 +501,18 @@ std::vector<domain::Shader> StateRepository::list_shaders(
 
 StateRepository::ReclassifyReport StateRepository::reclassify_all(
     const std::function<domain::Classification(
-        const domain::ShaderId&, const domain::DxbcFeatures&)>& classifier) {
+        const domain::ShaderId&, const domain::DxbcFeatures&)>& classifier,
+    bool include_manual) {
     std::lock_guard lock(mutex_);
     ReclassifyReport r;
     for (auto& [_, s] : shaders_) {
         ++r.total;
         const auto old_c = s.classification();
+        if (!include_manual &&
+            old_c.provenance == domain::ClassificationProvenance::Manual) {
+            ++r.skipped_manual;
+            continue;
+        }
         const auto new_c = classifier(s.id(), s.features());
 
         const bool g_changed = (old_c.group      != new_c.group);
