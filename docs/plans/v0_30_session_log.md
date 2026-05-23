@@ -498,3 +498,105 @@ through API-driven bootstrap rather than baked-in CRC32 tables. The
 state file carries everything needed for future sessions to skip
 straight to publishing — manual tags, derived signatures, classified
 shaders all survive launches.
+
+---
+
+## v0.30.15 → v0.30.18 — perf overhaul + format-predicate quality fix
+
+### Overlay perf (v0.30.15)
+
+Player reported the game tanked when the addon pane was open. Root
+cause: overlay called `list_shaders()` every frame at 60Hz, copying
+all ~30k Shader values into a fresh vector (tens of MB allocator
+traffic per frame). Fix: TTL snapshot cache refreshing the heavy
+reads at 4Hz, plus `StateRepository::aggregate_classifications()`
+that walks the shader map once under the lock and returns just
+size_t counts. Also pruned the classification breakdown from the
+overlay (operator diagnostic, belongs on `/api/v1/diagnostics`).
+
+### Hot-path overhaul (v0.30.16)
+
+Per-classified-draw cost was 6+ mutex acquires, 2 Session copies,
+1 Shader copy. At ~14k draws/frame × 60Hz the Shader copy alone
+was gigabytes/sec of allocator traffic. Fixed:
+
+1. **Pipeline → ShaderGroup cache.** PipelineEntry { ShaderId,
+   atomic<group>, atomic<bound> } indexed by pipeline_handle.
+   `pipeline_group_and_note()` is the new hot-path resolver:
+   single shared_lock, one hashmap probe, two atomic ops. No
+   Shader copy, no repo round-trip. Worker fans out classifications
+   via `publish_pipeline_classification()` after classify() runs.
+2. **Atomic mirrors.** `infra::g_current_frame` updated on present;
+   `PublishingService::publishing_mode_mirror_` updated from
+   composition. observe_draw / observe_dispatch read atomics
+   instead of copying Session.
+3. **Drop note_bind from hot path.** PipelineEntry::bound atomic
+   replaces Shader::bind_count. /diagnostics' bound_count by
+   group now sourced from the bridge's pipeline cache via
+   `aggregate_bound_pipelines_by_group()`.
+4. **Drop mutate_surface from hot path.** PublishingService's
+   OwnedTexture already had capture_count and last_capture_frame;
+   the Surface aggregate's CaptureState was a duplicate. New
+   `surface_snapshots()` exports the live state on demand; API +
+   overlay merge with the Surface aggregate's identity fields.
+
+### Counter batching (v0.30.17)
+
+The last remaining repo-mutex per draw was note_draw / note_dispatch
+bumping Session.counters. Replaced with `g_pending_{draws,
+dispatches}` atomic deltas in the bridge, flushed once per present
+in on_reshade_present. Drops ~840k mutex acquires per second to 60.
+
+Also added per-surface diagnostics: SurfaceSnapshot now carries
+`{locked_width, locked_height, locked_format, skipped_shape_mismatch}`
+so a low-capture surface lights up the offending locked format
+without guesswork.
+
+### Format predicate (v0.30.18) — quality fix
+
+The per-surface diagnostic immediately revealed: NORMALS had
+locked to format=10 (R16G16B16A16_FLOAT) but the canonical FFXIV
+G-buffer Normals write is format=87 (B8G8R8A8_UNORM). NORMALS was
+publishing 297k captures of the wrong pass (some HDR / pre-pass
+shape that the over-permissive Normals Layer-2 signature also
+catches), while shape-rejecting the 17,612 canonical BGRA8 draws
+(which matched MATERIAL's count exactly, since they're the same
+dual-RT G-buffer pair).
+
+SemanticEntry gains `preferred_format`. The format predicate
+filters draws BEFORE the size gate and BEFORE the shape lock —
+non-matching formats never reach the lock and can't poison the
+first-format-wins decision. Per v0.22 G-buffer research plus
+live observation on FFXIV 7.5:
+- NORMALS, MATERIAL, DECALS, DECALS_WATER, ALBEDO → b8g8r8a8_unorm
+- MOTIONVECTORS                                  → r16g16_float
+
+After the fix, all 6 surfaces lock to their canonical formats and
+the symmetric pairs match exactly (NORMALS == MATERIAL,
+DECALS == ALBEDO).
+
+### Per-classified-draw cost — final
+
+| | v0.30.14 | v0.30.18 |
+|--|--|--|
+| Mutex acquires | 6+ | 2 |
+| Session copies | 2 | 0 |
+| Shader copies | 1 | 0 |
+| Repo mutex / draw | 4 | 0 (batched) |
+
+### Honest residual quality issue
+
+The Normals Layer-2 signature catches 14,098 shaders but only a
+tiny fraction (~2-3 actively-bound at any time) do the canonical
+BGRA8 dual-RT G-buffer write — the rest write to other formats
+and are correctly filtered by the format predicate. Result:
+NORMALS publishes correct content but at a low refresh rate
+(~0.09 captures/frame). The signature is structurally too
+permissive on FFXIV 7.5; tightening it (e.g. with additional
+constraints on output mask or input semantic) is a separable
+follow-up.
+
+DECALS / ALBEDO fire on FFXIV's unified 5-RT pass and capture at
+~8/frame; for community shaders wanting fresh g-buffer normals,
+DECALS may be the better surface in practice (RT 0 of that 5-RT
+pass).
