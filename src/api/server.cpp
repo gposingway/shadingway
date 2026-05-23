@@ -868,33 +868,25 @@ void register_routes(httplib::Server& svr) {
 
     // ── Diagnostics ──
     svr.Get("/api/v1/diagnostics", [](const httplib::Request&, httplib::Response& res) {
-        const auto sess    = infra::state_repository().session();
-        const auto shaders = infra::state_repository().list_shaders();
+        const auto sess = infra::state_repository().session();
 
-        // Per-group breakdown: count + how many have at least one bind.
-        // Cap at ShaderGroup::Count so anyone extending the enum doesn't
-        // overflow the array silently.
+        // Single-pass aggregation under the repo mutex — no full Shader
+        // copies. Replaces the v0.30.6 list_shaders() walk that was
+        // O(N) shaders' worth of allocations on every diagnostic poll.
+        const auto agg = infra::state_repository().aggregate_classifications();
         constexpr std::size_t kGroupCount = static_cast<std::size_t>(domain::ShaderGroup::Count);
-        std::array<std::size_t, kGroupCount> total_per_group{};
-        std::array<std::size_t, kGroupCount> bound_per_group{};
-        for (const auto& s : shaders) {
-            const auto g = static_cast<std::size_t>(s.classification().group);
-            if (g >= kGroupCount) continue;
-            ++total_per_group[g];
-            if (s.observation().bind_count > 0) ++bound_per_group[g];
-        }
         nlohmann::json by_group = nlohmann::json::array();
         for (std::size_t i = 0; i < kGroupCount; ++i) {
-            if (total_per_group[i] == 0) continue;
+            if (agg.total_per_group[i] == 0) continue;
             by_group.push_back({
                 {"group",         domain::group_name(static_cast<domain::ShaderGroup>(i))},
-                {"shader_count",  total_per_group[i]},
-                {"bound_count",   bound_per_group[i]},
+                {"shader_count",  agg.total_per_group[i]},
+                {"bound_count",   agg.bound_per_group[i]},
             });
         }
 
         send_json(res, {
-            {"shader_count",   infra::state_repository().shader_count()},
+            {"shader_count",   agg.total},
             {"surface_count",  infra::state_repository().list_surfaces().size()},
             {"presents",       sess.counters().presents},
             {"draws",          sess.counters().draws},

@@ -499,6 +499,20 @@ std::vector<domain::Shader> StateRepository::list_shaders(
     return out;
 }
 
+StateRepository::ClassificationAggregate StateRepository::aggregate_classifications() const {
+    std::lock_guard lock(mutex_);
+    ClassificationAggregate agg;
+    constexpr std::size_t kN = static_cast<std::size_t>(domain::ShaderGroup::Count);
+    for (const auto& [_, s] : shaders_) {
+        ++agg.total;
+        const auto g = static_cast<std::size_t>(s.classification().group);
+        if (g >= kN) continue;
+        ++agg.total_per_group[g];
+        if (s.observation().bind_count > 0) ++agg.bound_per_group[g];
+    }
+    return agg;
+}
+
 StateRepository::ReclassifyReport StateRepository::reclassify_all(
     const std::function<domain::Classification(
         const domain::ShaderId&, const domain::DxbcFeatures&)>& classifier,

@@ -19,6 +19,7 @@
 #include "../domain/surface.h"
 #include "signature_evaluator.h"
 
+#include <array>
 #include <filesystem>
 #include <functional>
 #include <mutex>
@@ -65,6 +66,19 @@ public:
 
     std::size_t shader_count() const;
     void clear_shaders();
+
+    // Aggregated classification counters. Walks the shader map ONCE
+    // under the repository mutex and returns a tiny struct of counts —
+    // intended for the in-game overlay's per-frame refresh where
+    // list_shaders() (which copies every Shader) was eating frame time.
+    // The bounds are static_cast<size_t>(ShaderGroup::Count); any
+    // out-of-range group is silently dropped.
+    struct ClassificationAggregate {
+        std::size_t total                                             = 0;
+        std::array<std::size_t, static_cast<std::size_t>(domain::ShaderGroup::Count)> total_per_group{};
+        std::array<std::size_t, static_cast<std::size_t>(domain::ShaderGroup::Count)> bound_per_group{};
+    };
+    ClassificationAggregate aggregate_classifications() const;
 
     // Re-runs classification against every shader in the repository
     // using the supplied callable (typically
