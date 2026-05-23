@@ -16,6 +16,7 @@
 #include "domain/classification_service.h"
 #include "domain/session.h"
 #include "infra/logging.h"
+#include "infra/reshade_bridge.h"
 #include "infra/signature_evaluator.h"
 #include "infra/state_repository.h"
 
@@ -64,10 +65,15 @@ void on_addon_load() {
         "Shadingway: classification service seeded with " +
         std::to_string(shadingway::domain::classification_service().signature_library().size()) +
         " built-in signature(s)");
+
+    // Hook the ReShade event surface. The bridge starts background
+    // workers as a side effect of registration.
+    shadingway::infra::register_reshade_events();
 }
 
 void on_addon_unload() {
     shadingway::logging::info("Shadingway: saving state and unloading");
+    shadingway::infra::unregister_reshade_events();
     shadingway::infra::state_repository().save();
 }
 
