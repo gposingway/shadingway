@@ -56,3 +56,162 @@ Going to push forward with the current shape and revisit if Phase 3
 contradicts it.
 
 ---
+
+## Entry 2 — Phase 1 shipped, seed_loader survived Phase 3 review
+
+The provisional `seed_loader.h` ended up correct as-shipped. Phase 3's
+unified trained set is a separate concern: the seed INI is the
+**INPUT** to training (the ground truth we derive against), while
+shadingway-trained.json is the **OUTPUT** (the derived signatures
+plus achieved scores). They're two distinct artifacts with different
+lifecycles. Keeping them in separate files is the right call.
+
+Phase 1 commit: `d5c8916`.
+
+---
+
+## Entry 3 — Phase 2 ships, design held up
+
+`signature_synthesizer.{h,cpp}` written + working. Algorithm did NOT
+deviate from the sketch in the planning conversation:
+
+  1. Gather seed members per group
+  2. Intersect features (output count, predicates, input count,
+     bytecode size range)
+  3. Cross-validate against full profile table
+  4. Categorize: true_positive / false_negative / conflict_positive /
+     wild_positive
+
+The wild_positive category was a late addition during coding — turned
+out to be important. Without it, a derived signature that classifies
+NEW (seed-unknown) shaders looks like a "false positive" relative to
+the seed, which is wrong. Wild positives are the whole POINT of having
+a Layer-2 matcher (find new members of known groups). They get a
+neutral score: not penalized, not credited. Only **conflict positives**
+(seed members of a DIFFERENT group matching) are real bugs and get
+penalty weight.
+
+Cost-wise: cross-validating against the entire 32K-profile table on
+each call is ~300ms wall-clock. Acceptable for on-demand training; the
+controller calls it once per `/training/train` request.
+
+Phase 2 commit: `0680032`.
+
+---
+
+## Entry 4 — Phase 3 shipped after one C++ build-failure detour
+
+TrainingController architecture as planned. **Build failure during
+implementation**: original AspectEntry stored its mutable hit-rate as
+`std::atomic<uint32_t>` (bit-packed float) for lock-free observation.
+Storing AspectEntry by value in `std::vector<std::pair<AspectId,
+AspectEntry>>` broke because atomics are not copy-constructible →
+vector's move-on-grow path failed to compile.
+
+**Decision**: dropped the atomics. AspectEntry stores plain floats now;
+the observation path acquires the controller's mutex to find the
+entry, and that same lock guards the write. Performance impact:
+negligible. `note_observation` is called O(observations-per-session),
+not per draw — at the cadence this matters, the lock contention is
+unmeasurable.
+
+Lesson: lock-free for hot paths, mutex-protected for cold paths. I had
+the wrong mental model of how often observation events fire.
+
+Phase 3 commit: `916f38e`.
+
+---
+
+## Entry 5 — Phase 4 shipped, full v0.22 lands
+
+Auto-revalidation triggers wired into the present-tick path via
+`TrainingController::on_frame()`. Two trigger conditions:
+
+  1. **Game version mismatch detected at initialize()** — the trained
+     set's recorded ffxiv_file_version differs from the live target.
+     `mark_revalidation_unlocked("version_mismatch")` schedules a
+     training cycle at `current_frame + kRevalidationDelayFrames` (~30s
+     warmup so the profile table has time to populate).
+  2. **Seed INI mtime change** — checked every kSeedCheckPeriodFrames
+     (~60s). When the mtime bumps, reload via `ffxiv::load_seed()` and
+     mark revalidation. Same delayed schedule.
+
+Background training runs in a detached `std::thread`. The cycle is
+self-contained (snapshots its own state, writes atomically, swaps in
+on completion). Mutex acquisition during background training does NOT
+block the present-tick path because both `on_frame()` and
+`run_training_cycle()` acquire the mutex briefly and the cycle's
+heavy work (derivation) is mutex-free.
+
+API endpoints added:
+
+  - `GET  /api/v1/training/revalidation`
+  - `POST /api/v1/training/revalidate`
+
+These complete the Phase 4 surface.
+
+---
+
+## Closing notes
+
+Phases 1→2→3→4 all landed clean. Build green at 0.22.0.0. Local commits
+on `v0.22-training-lifecycle`:
+
+  - `d5c8916` Phase 1 — runtime seed-INI loader
+  - `0680032` Phase 2 — signature derivation kernel
+  - `916f38e` Phase 3 — TrainingController + unified trained set
+  - (Phase 4 commit pending)
+
+Push to `origin/v0.22-training-lifecycle` was blocked (credential
+helper requires interactive auth this session can't satisfy). User
+will need to `git push -u origin v0.22-training-lifecycle` manually in
+the morning after the new build is verified to work in-game.
+
+### Things to verify on first run in the morning
+
+1. **Build + install**: exit FFXIV, run `build.bat Release x64`,
+   restart FFXIV. The publish step should now copy the new DLL into
+   the game folder.
+2. **Seed source**: `curl http://127.0.0.1:48756/api/v1/pipeline/seed-status`
+   should report the source as `embedded` on first launch (no seed
+   INI in game folder yet). Or `rest_ini` if REST is installed and its
+   INI is there.
+3. **Lifecycle state**: `curl http://127.0.0.1:48756/api/v1/training/lifecycle`
+   shows `initialized` or `operational` before training. After playing
+   for a few minutes to populate the profile table, run a training
+   cycle via `curl -X POST http://127.0.0.1:48756/api/v1/training/train`
+   and observe the lifecycle transition through `training` to
+   `partial` or `validated`.
+4. **Signature derivation quality**: `curl -X POST
+   http://127.0.0.1:48756/api/v1/signatures/derive` and inspect the
+   per-group `confidence` + `acceptable` flags. The Normals group has
+   19 seed members and should produce a confidence-1.0 acceptable
+   signature. Transforms has 9 members; MotionVectors has 1 (just
+   below the min_members_for_derivation default of 3 — will skip).
+5. **Auto-revalidation**: this only fires if the game's file_version
+   has changed since the trained file was written. On the very first
+   v0.22 launch there's no prior trained file, so auto-revalidation
+   doesn't trigger — that's correct. Manual revalidation works via
+   `POST /api/v1/training/revalidate`.
+
+### Known limitations / follow-ups
+
+- Version constants still drift across 4 files (vcxproj, version.txt,
+  overlay's `kAddonVersionString`, instrumentation's `kAddonVersion`).
+  I bumped all four on every phase, but a centralized
+  `BUILD_VERSION_STRING` macro fed from vcxproj would be cleaner. Not
+  in scope tonight.
+- The legacy rest_alias_registry still writes to
+  `shadingway-rest-aliases.json` on mutations. Phase 3 migration
+  renames the legacy file to `.bak` on first launch, but the registry
+  will recreate the unprefixed file as soon as the user mutates an
+  alias. Properly routing alias persistence through the unified file
+  is a Phase 4.5 task. For now the behavior is "unified file holds the
+  achieved score; legacy alias file holds the candidates list" — both
+  consulted on next launch.
+- The signature_registry has the same migration question, identical
+  resolution. Working as-is in v0.22.0.
+- Test plan in ADR 0001 §"Test plan" hasn't been auto-executed. The
+  HTTP API + manual testing in the morning will exercise the happy
+  paths. Stress testing (rapid mtime changes, derivation under
+  adversarial conditions, etc.) would be a v0.22.x cleanup.

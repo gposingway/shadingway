@@ -15,6 +15,28 @@ behaves — without restarting the game or recompiling.
 - **Quick test**: `curl http://127.0.0.1:48756/api/v1/health` →
   `{"ok": true}`
 
+## What's new in v0.22
+
+Per [ADR 0001](adr/0001-progressive-training-lifecycle.md). All four
+phases shipped:
+
+- **Phase 1** — runtime seed-INI loader. Replaces compile-time baked
+  hash tables. New endpoints: `/api/v1/pipeline/seed-status`,
+  `/api/v1/pipeline/seed-status/reload`.
+- **Phase 2** — signature derivation kernel. Automated feature
+  intersection + cross-validation. New endpoint:
+  `/api/v1/signatures/derive`.
+- **Phase 3** — unified `TrainingController` + `shadingway-trained.json`.
+  Per-aspect arm/disarm with achieved-derived thresholds. New
+  endpoints: `/api/v1/training/lifecycle`, `/api/v1/training/train`.
+- **Phase 4** — auto-revalidation triggers. Game-version mismatch +
+  seed-INI mtime change detection. New endpoints:
+  `/api/v1/training/revalidation`, `/api/v1/training/revalidate`.
+
+The single best new endpoint for understanding addon state:
+`GET /api/v1/training/lifecycle` — full per-aspect status board plus
+the derived lifecycle predicate.
+
 ## Conventions
 
 - **Success**: `200 OK` for queries, `200 OK` for accepted mutations,
@@ -84,6 +106,8 @@ Layer-1 hash table, frame statistics, and runtime miss tracking.
 | POST | `/api/v1/pipeline/clear-stats` | Zero the frame statistics counters. |
 | POST | `/api/v1/pipeline/promote-hash` | Manually promote a hash. Body: `{hash: uint32, group: "Normals", is_compute: false}`. |
 | DELETE | `/api/v1/pipeline/promote-hash?hash=N&is_compute=BOOL` | Clear a manual promotion. |
+| GET | `/api/v1/pipeline/seed-status` | **v0.22** — where the Layer-1 hash table was loaded from (embedded / shadingway INI / REST INI), per-group hash counts, parse warnings, source file path. |
+| POST | `/api/v1/pipeline/seed-status/reload` | **v0.22** — re-read the seed INI from disk. Hot-reloadable; signature library + manual promotions survive. |
 
 ---
 
@@ -141,17 +165,30 @@ The signature library that powers Layer-2 classification. Live, hot-reloadable.
 | POST | `/api/v1/signatures/reset-defaults` | Restore built-in defaults (overwriting current). |
 | POST | `/api/v1/signatures/re-resolve?dry_run=BOOL&bypass_static=BOOL&samples=N` | Run every captured profile through the matcher. Returns per-group diffs (prior vs next count), fidelity score, and up to `N` example deltas. `dry_run=true&bypass_static=true` is the canonical **fidelity test** — measures pure signature recovery against the seed truth. |
 | POST | `/api/v1/signatures/preview?examples=N` | Submit a candidate signature, get back `would_match` count + up to `N` exemplar matches + up to `N` near-misses (signatures that failed exactly one predicate). Powers iterative tuning without saving. |
+| POST | `/api/v1/signatures/derive` | **v0.22** — automated signature derivation. Walks the seed truth + captured profile table, intersects features per group, emits candidate signatures + cross-validation report (true positives, false negatives, conflict positives, wild positives, confidence). Body (all optional): `{min_members, sample_cap, bytecode_tolerance, acceptance_threshold, require_bind_count, persist}`. When `persist=true`, acceptable signatures install (or replace) under names like `auto:Normals`. |
 
 ---
 
 ## Training
 
-Guided signature validation workflow.
+The v0.22 progressive training lifecycle plus the v0.21 guided session
+endpoints.
+
+### Lifecycle (v0.22)
 
 | Method | Path | Description |
 |---|---|---|
-| GET | `/api/v1/training/status?refresh=BOOL` | Per-signature progress: matching count, actively-bound count, exemplar SHA, learned-at timestamp. |
-| POST | `/api/v1/training/start` | Begin a training session. |
+| GET | `/api/v1/training/lifecycle` | Per-aspect status board: every `(kind, target)` with achieved, threshold, live_hit_rate, armed, warming_up, learn_source. Aggregate lifecycle state (initialized / operational / training / validated / partial) plus `fraction_validated`. The single best endpoint for "what's the addon's current learnable-aspect health?" |
+| POST | `/api/v1/training/train` | Synchronous full training cycle: derive signatures, install acceptable ones, snapshot every kind's achievements, write `shadingway-trained.json`. ~300ms; returns the per-aspect achieved map. |
+| GET | `/api/v1/training/revalidation` | Revalidation status — auto-detection of game-version mismatch + seed INI mtime change. Shows whether a background cycle is pending or running. |
+| POST | `/api/v1/training/revalidate` | Asynchronously trigger a training cycle in a background thread. Returns 409 if one is already running. Poll `/api/v1/training/revalidation` for status. |
+
+### Guided session (v0.21)
+
+| Method | Path | Description |
+|---|---|---|
+| GET | `/api/v1/training/status?refresh=BOOL` | Per-signature progress for the *guided training session* (separate from the unified lifecycle): matching count, actively-bound count, exemplar SHA, learned-at timestamp. |
+| POST | `/api/v1/training/start` | Begin a guided training session. |
 | POST | `/api/v1/training/finish` | End the current session. |
 | POST | `/api/v1/training/reset` | Back to `Idle`, clears learned state. |
 | POST | `/api/v1/training/bundle` | Export the trained bundle. Body (optional): `{path: "..."}` — path must canonicalize within the addon directory. |

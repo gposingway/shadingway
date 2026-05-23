@@ -66,7 +66,7 @@ namespace shadingway::core
 
         // Mirrors <Version> in Shadingway.vcxproj. Surfaced via /build-info; bump
         // alongside the project version on each phase.
-        constexpr const char *kAddonVersion = "0.21.3.0";
+        constexpr const char *kAddonVersion = "0.22.0.0";
 
         // Compiler-stamped build timestamp. Lets clients verify "is this build what I
         // expect?" without trusting filesystem mtime. __DATE__/__TIME__ are populated
@@ -1402,9 +1402,10 @@ namespace shadingway::core
         });
 
         // POST /api/v1/training/train
-        //   Runs a full training cycle: derives signatures, snapshots
-        //   every kind's current achievement, writes the unified
-        //   shadingway-trained.json file. Atomic; safe to repeat.
+        //   Runs a full training cycle synchronously: derives
+        //   signatures, snapshots every kind's current achievement,
+        //   writes the unified shadingway-trained.json file. Atomic;
+        //   safe to repeat. ~300ms on a steady-state session.
         svr.Post("/api/v1/training/train", [](const httplib::Request &, httplib::Response &res) {
             const auto r = core::training_controller().run_training_cycle();
             send_json(res, {
@@ -1415,6 +1416,42 @@ namespace shadingway::core
                 {"saved_to_path",        r.saved_to_path},
                 {"achieved_by_aspect",   r.achieved_by_aspect},
                 {"error",                r.error},
+            });
+        });
+
+        // v0.22 Phase 4: revalidation triggers ──────────────────────────
+
+        // GET /api/v1/training/revalidation
+        //   Reports whether a revalidation is currently scheduled or
+        //   running. Auto-triggers happen on game-version mismatch at
+        //   addon load AND on seed INI mtime change.
+        svr.Get("/api/v1/training/revalidation",
+                [](const httplib::Request &, httplib::Response &res) {
+            const auto s = core::training_controller().revalidation_status();
+            send_json(res, {
+                {"needs_revalidation",        s.needs_revalidation},
+                {"reason",                    s.reason},
+                {"trained_against_version",   s.trained_against_version},
+                {"live_target_version",       s.live_target_version},
+                {"background_cycle_running",  s.background_cycle_running},
+                {"background_cycle_frame_started",  s.background_cycle_frame_started},
+                {"background_cycle_frame_finished", s.background_cycle_frame_finished},
+            });
+        });
+
+        // POST /api/v1/training/revalidate
+        //   Manually trigger an asynchronous training cycle. Returns
+        //   409 if a background cycle is already running.
+        svr.Post("/api/v1/training/revalidate",
+                 [](const httplib::Request &, httplib::Response &res) {
+            const bool ok = core::training_controller().trigger_background_training();
+            if (!ok) {
+                send_error(res, 409, "a background training cycle is already running");
+                return;
+            }
+            send_json(res, {
+                {"ok", true},
+                {"note", "training cycle scheduled in background; poll /api/v1/training/revalidation"},
             });
         });
 

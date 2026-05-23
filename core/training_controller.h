@@ -164,6 +164,37 @@ namespace shadingway::core
         // Aggregate fraction of aspects currently armed.
         float fraction_validated() const;
 
+        // v0.22 Phase 4: revalidation triggers ────────────────────────
+
+        // Set true when initialize() detects the game version doesn't
+        // match what the trained set was trained against, OR when a
+        // seed INI mtime change is observed. The controller will
+        // schedule a training cycle on a background thread after a
+        // brief warmup so the shader profile table has time to populate.
+        bool needs_revalidation() const;
+
+        // Last-observed seed INI mtime + content fingerprint. Compared
+        // against current state every kSeedCheckPeriod frames; mtime
+        // bump → set needs_revalidation, schedule a training cycle.
+        struct RevalidationStatus {
+            bool        needs_revalidation = false;
+            std::string reason;            // "version_mismatch" | "seed_changed" | ""
+            std::string trained_against_version;
+            std::string live_target_version;
+            bool        background_cycle_running = false;
+            uint64_t    background_cycle_frame_started = 0;
+            uint64_t    background_cycle_frame_finished = 0;
+        };
+        RevalidationStatus revalidation_status() const;
+
+        // Manually trigger an asynchronous training cycle. Detached
+        // thread; safe to call from API handler. Returns false if a
+        // background cycle is already running.
+        bool trigger_background_training();
+
+        static constexpr uint64_t kRevalidationDelayFrames = 1800; // ~30s at 60fps
+        static constexpr uint64_t kSeedCheckPeriodFrames   = 3600; // ~60s at 60fps
+
         // ── Persistence (mostly internal, exposed for tests/diagnostics) ─
 
         nlohmann::json snapshot_to_unified_json() const;
@@ -196,9 +227,26 @@ namespace shadingway::core
         std::string                                                              trained_against_iso_;
         std::string                                                              trained_against_file_version_;
 
+        // v0.22 Phase 4 — revalidation state.
+        std::atomic<bool>                                                        needs_revalidation_{false};
+        std::string                                                              revalidation_reason_;
+        std::string                                                              revalidation_live_version_;
+        std::atomic<uint64_t>                                                    pending_revalidation_at_frame_{0};
+        std::atomic<bool>                                                        background_cycle_running_{false};
+        std::atomic<uint64_t>                                                    background_cycle_started_frame_{0};
+        std::atomic<uint64_t>                                                    background_cycle_finished_frame_{0};
+        std::atomic<uint64_t>                                                    next_seed_check_frame_{kSeedCheckPeriodFrames};
+        std::filesystem::file_time_type                                          last_seed_ini_mtime_{};
+        std::filesystem::path                                                    last_seed_ini_path_;
+
         // Helpers
         AspectEntry &ensure_entry_unlocked(const AspectId &id);
         AspectStatus build_status_unlocked(const AspectId &id, const AspectEntry &e, uint64_t now_frame) const;
+
+        // Phase 4 helpers
+        void check_for_seed_changes_unlocked();
+        void mark_revalidation_unlocked(const std::string &reason);
+        void run_background_training_async();
 
         // Migration: read legacy JSON files, populate registries, write
         // unified file, rename legacy → .bak. Best-effort; failures

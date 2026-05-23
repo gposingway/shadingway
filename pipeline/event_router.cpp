@@ -10,6 +10,7 @@
 #include "../core/logging.h"
 #include "../core/rendering_steady.h"
 #include "../core/safe_call.h"
+#include "../core/training_controller.h"
 #include "../extraction/constant_extraction.h"
 #include "../extraction/extraction_manager.h"
 #include "../extraction/rt_census.h"
@@ -739,6 +740,15 @@ namespace shadingway::pipeline::event_router
                                           { extraction::constant_extraction().on_present(fi); });
             ::shadingway::core::safe_call(::shadingway::core::modules::kUiBypass, [&]()
                                           { extraction::ui_bypass().on_present(fi); });
+
+            // v0.22 Phase 4 — TrainingController frame tick: drives the
+            // warmup grace window, the auto-revalidation kick after
+            // pending_revalidation_at_frame_, and the periodic seed-INI
+            // mtime check. Cheap (a couple of atomic ops in the common
+            // path); short-circuits before doing any actual work unless
+            // a condition fires.
+            ::shadingway::core::safe_call(::shadingway::core::modules::kConstantExtraction, [&]()
+                                          { ::shadingway::core::training_controller().on_frame(); });
 
             // Service any deferred reload-effects request now that we're at a frame
             // boundary with a runtime in hand. NOT wrapped - failure here means

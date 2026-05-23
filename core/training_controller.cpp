@@ -22,6 +22,7 @@
 #include <filesystem>
 #include <fstream>
 #include <nlohmann/json.hpp>
+#include <thread>
 
 namespace shadingway::core
 {
@@ -175,7 +176,108 @@ void TrainingController::note_observation(AspectKind k, const std::string &targe
 }
 
 void TrainingController::on_frame() {
-    frame_counter_.fetch_add(1, std::memory_order_relaxed);
+    const uint64_t now = frame_counter_.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (!initialized_.load(std::memory_order_acquire)) return;
+
+    // Phase 4: revalidation pending + warmup elapsed → kick a
+    // background training cycle. Single-shot via the at-frame counter:
+    // pending_revalidation_at_frame_ is zeroed once dispatched.
+    const uint64_t pending = pending_revalidation_at_frame_.load(std::memory_order_acquire);
+    if (pending != 0 && now >= pending &&
+        !background_cycle_running_.load(std::memory_order_acquire)) {
+        uint64_t expected = pending;
+        if (pending_revalidation_at_frame_.compare_exchange_strong(
+                expected, 0, std::memory_order_acq_rel)) {
+            run_background_training_async();
+        }
+    }
+
+    // Phase 4: periodic seed-INI mtime check.
+    const uint64_t next_check = next_seed_check_frame_.load(std::memory_order_acquire);
+    if (now >= next_check) {
+        next_seed_check_frame_.store(now + kSeedCheckPeriodFrames, std::memory_order_release);
+        std::lock_guard<std::mutex> lock(mutex_);
+        check_for_seed_changes_unlocked();
+    }
+}
+
+void TrainingController::check_for_seed_changes_unlocked() {
+    if (last_seed_ini_path_.empty()) return;
+    if (!std::filesystem::exists(last_seed_ini_path_)) return;
+    std::error_code ec;
+    const auto mtime = std::filesystem::last_write_time(last_seed_ini_path_, ec);
+    if (ec) return;
+    if (mtime != last_seed_ini_mtime_) {
+        logging::info("training_controller: seed INI mtime changed; reloading + revalidating");
+        last_seed_ini_mtime_ = mtime;
+        // Reload the seed maps and schedule a training cycle.
+        // Note: ffxiv::load_seed() acquires its own mutex; safe to call
+        // while holding ours since the two don't share lock domain.
+        ffxiv::load_seed();
+        mark_revalidation_unlocked("seed_changed");
+    }
+}
+
+void TrainingController::mark_revalidation_unlocked(const std::string &reason) {
+    needs_revalidation_.store(true, std::memory_order_release);
+    revalidation_reason_ = reason;
+    const uint64_t now = frame_counter_.load(std::memory_order_acquire);
+    pending_revalidation_at_frame_.store(now + kRevalidationDelayFrames,
+                                         std::memory_order_release);
+    logging::info(std::format(
+        "training_controller: revalidation scheduled (reason={}, in {} frames)",
+        reason, kRevalidationDelayFrames));
+}
+
+bool TrainingController::needs_revalidation() const {
+    return needs_revalidation_.load(std::memory_order_acquire);
+}
+
+TrainingController::RevalidationStatus TrainingController::revalidation_status() const {
+    RevalidationStatus s;
+    s.needs_revalidation = needs_revalidation();
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        s.reason                  = revalidation_reason_;
+        s.trained_against_version = trained_against_file_version_;
+        s.live_target_version     = revalidation_live_version_;
+    }
+    s.background_cycle_running        = background_cycle_running_.load(std::memory_order_acquire);
+    s.background_cycle_frame_started  = background_cycle_started_frame_.load(std::memory_order_acquire);
+    s.background_cycle_frame_finished = background_cycle_finished_frame_.load(std::memory_order_acquire);
+    return s;
+}
+
+bool TrainingController::trigger_background_training() {
+    if (background_cycle_running_.exchange(true, std::memory_order_acq_rel)) {
+        // Already running; refuse.
+        background_cycle_running_.store(true, std::memory_order_release);
+        return false;
+    }
+    // We're now the owner of the background flag.
+    background_cycle_running_.store(true, std::memory_order_release);
+    background_cycle_started_frame_.store(
+        frame_counter_.load(std::memory_order_acquire),
+        std::memory_order_release);
+    std::thread([this]() {
+        try {
+            run_training_cycle();
+        } catch (const std::exception &e) {
+            logging::error(std::string("training_controller: background cycle threw: ") + e.what());
+        }
+        background_cycle_finished_frame_.store(
+            frame_counter_.load(std::memory_order_acquire),
+            std::memory_order_release);
+        background_cycle_running_.store(false, std::memory_order_release);
+        // Mark revalidation as complete (the cycle wrote a fresh trained
+        // file with the live target version).
+        needs_revalidation_.store(false, std::memory_order_release);
+    }).detach();
+    return true;
+}
+
+void TrainingController::run_background_training_async() {
+    trigger_background_training();
 }
 
 // ─────────────────────────────────────────────────────────────────────
@@ -533,6 +635,7 @@ void TrainingController::initialize() {
                 logging::info("training_controller: loaded " +
                               std::to_string(snapshot_aspects().size()) +
                               " aspects from " + trained_path.string());
+                loaded_from_path_ = trained_path.string();
             } else {
                 logging::warning("training_controller: parse error on " +
                                  trained_path.string() + " — " + err);
@@ -543,6 +646,41 @@ void TrainingController::initialize() {
     } else {
         // First v0.22 launch — migrate legacy files if present.
         migrate_from_legacy_files();
+    }
+
+    // Phase 4: detect version mismatch. If the loaded trained file was
+    // produced against a different FFXIV file version than the running
+    // game, schedule a revalidation cycle.
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        const auto target_info = core::get_target_info();
+        revalidation_live_version_ = target_info.file_version;
+        if (!trained_against_file_version_.empty() &&
+            !target_info.file_version.empty() &&
+            trained_against_file_version_ != target_info.file_version) {
+            mark_revalidation_unlocked("version_mismatch");
+            logging::info(std::format(
+                "training_controller: trained set was for FFXIV {} but live target is {} — "
+                "scheduling auto-revalidation",
+                trained_against_file_version_, target_info.file_version));
+        }
+
+        // Record the seed INI path + mtime for future change detection.
+        // Check both candidates in the same precedence order seed_loader
+        // uses. The one that exists (if any) becomes our watched path.
+        std::array<const char *, 2> candidates = {
+            "shadingway-seed-hashes.ini",
+            "ReshadeEffectShaderToggler.ini",
+        };
+        for (const auto *name : candidates) {
+            const auto path = std::filesystem::absolute(name);
+            if (std::filesystem::exists(path)) {
+                last_seed_ini_path_ = path;
+                std::error_code ec;
+                last_seed_ini_mtime_ = std::filesystem::last_write_time(path, ec);
+                break;
+            }
+        }
     }
 
     initialized_.store(true, std::memory_order_release);
