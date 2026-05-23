@@ -66,7 +66,7 @@ namespace shadingway::core
 
         // Mirrors <Version> in Shadingway.vcxproj. Surfaced via /build-info; bump
         // alongside the project version on each phase.
-        constexpr const char *kAddonVersion = "0.22.0.0";
+        constexpr const char *kAddonVersion = "0.22.1.0";
 
         // Compiler-stamped build timestamp. Lets clients verify "is this build what I
         // expect?" without trusting filesystem mtime. __DATE__/__TIME__ are populated

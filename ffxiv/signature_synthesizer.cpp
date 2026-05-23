@@ -20,23 +20,39 @@ namespace shadingway::ffxiv {
 
 namespace {
 
-// Convert a hash list from the seed map to a vector of profile snapshots
-// (skipping unresolved entries). The seed walk only returns hashes whose
-// profile has parsed DXBC.
-std::vector<pipeline::ShaderProfileSnapshot> gather_seed_profiles(
-    const std::unordered_map<uint32_t, GroupId>& seed_map,
+// Gather profiles that the live system already classifies as belonging
+// to `target`. Sources of resolved_group:
+//   1. Layer-1 seed (CRC hash → group; populated by seed_loader).
+//   2. Layer-2 signature matcher (DXBC structural match).
+//   3. Layer-3 live probe + discovery cache replay.
+//   4. Manual /api/v1/pipeline/promote-hash.
+//
+// This is the "use what we know" set — the LEARNING source for
+// derivation. v0.22.1 fix: previously we walked the seed map and tried
+// to find each hash in the profile table via CRC. That broke when the
+// game shipped new shaders (CRC drift) — the seed CRCs no longer existed
+// in the profile table, so derivation got zero members for groups the
+// signature matcher had ALREADY classified thousands of profiles into.
+// Switching to "filter the profile table by resolved_group" makes
+// derivation robust to seed staleness while still benefiting from seed
+// classifications when they DO match.
+std::vector<pipeline::ShaderProfileSnapshot> gather_members_by_group(
     GroupId target,
-    bool is_compute_seed,
     bool require_bind_count) {
 
     std::vector<pipeline::ShaderProfileSnapshot> out;
-    for (const auto& [hash, g] : seed_map) {
-        if (g != target) continue;
-        const auto p = pipeline::shader_profiles().find_by_crc(hash, is_compute_seed);
-        if (!p.has_value()) continue;
-        if (!p->dxbc_parsed || !p->parsed_dxbc.valid) continue;
-        if (require_bind_count && p->bind_count == 0) continue;
-        out.push_back(*p);
+    constexpr std::size_t kPageSize = 4096;
+    std::size_t offset = 0;
+    while (true) {
+        const auto page = pipeline::shader_profiles().list(target, kPageSize, offset);
+        if (page.empty()) break;
+        for (const auto& p : page) {
+            if (!p.dxbc_parsed || !p.parsed_dxbc.valid) continue;
+            if (require_bind_count && p.bind_count == 0) continue;
+            out.push_back(p);
+        }
+        if (page.size() < kPageSize) break;
+        offset += kPageSize;
     }
     return out;
 }
@@ -199,32 +215,8 @@ GroupSignature derive_signature_for(
     return sig;
 }
 
-// Map every seed hash to its group (pixel + compute combined) so we can
-// classify cross-validation hits as conflict/wild/etc.
-struct SeedIndex {
-    std::unordered_map<uint32_t, GroupId> pixel;
-    std::unordered_map<uint32_t, GroupId> compute;
-
-    GroupId resolve(uint32_t crc32, bool is_compute) const {
-        const auto& m = is_compute ? compute : pixel;
-        const auto it = m.find(crc32);
-        return (it == m.end()) ? GroupId::None : it->second;
-    }
-};
-
 void cross_validate(DerivationResult& r,
-                    const std::vector<pipeline::ShaderProfileSnapshot>& members,
-                    const SeedIndex& seed,
                     const DerivationConfig& cfg) {
-
-    // Indexed members by crc32 + is_compute for fast "is this a member"
-    // checks.
-    std::unordered_set<uint64_t> member_keys; // (is_compute << 32) | crc32
-    auto member_key = [](uint32_t crc, bool is_compute) {
-        return (static_cast<uint64_t>(is_compute ? 1u : 0u) << 32) | crc;
-    };
-    member_keys.reserve(members.size() * 2);
-    for (const auto& m : members) member_keys.insert(member_key(m.crc32, m.is_compute));
 
     auto make_sample = [](const pipeline::ShaderProfileSnapshot& p) {
         DerivationSampleShader s;
@@ -236,7 +228,17 @@ void cross_validate(DerivationResult& r,
         return s;
     };
 
-    // Walk the full profile table.
+    // v0.22.1: cross-validate using resolved_group, not seed CRC.
+    // Members of group G = profiles whose resolved_group == G. The seed
+    // already populated resolved_group at Layer-1; the signature matcher
+    // populated it at Layer-2; the discovery cache populated it via
+    // replay. All of those are valid sources of "this profile is in
+    // group G."
+    //
+    //   true positive    : resolved == r.group AND signature matches
+    //   false negative   : resolved == r.group AND signature MISSES
+    //   conflict positive: resolved != r.group AND resolved != None AND signature matches
+    //   wild positive    : resolved == None AND signature matches
     constexpr std::size_t kPageSize = 4096;
     std::size_t offset = 0;
     while (true) {
@@ -246,8 +248,7 @@ void cross_validate(DerivationResult& r,
             if (!snap.dxbc_parsed || !snap.parsed_dxbc.valid) continue;
 
             const auto attempt = evaluate_signature(snap, r.candidate);
-            const bool is_member = member_keys.count(member_key(snap.crc32, snap.is_compute)) > 0;
-            const auto seed_group = seed.resolve(snap.crc32, snap.is_compute);
+            const bool is_member = (snap.resolved_group == r.group);
 
             if (is_member) {
                 if (attempt.matched) ++r.true_positives;
@@ -261,8 +262,8 @@ void cross_validate(DerivationResult& r,
 
             if (!attempt.matched) continue;
 
-            // Matched, not a member. Classify by seed membership.
-            if (seed_group != GroupId::None && seed_group != r.group) {
+            // Matched, not a member.
+            if (snap.resolved_group != GroupId::None) {
                 ++r.conflict_positives;
                 if (r.conflict_positive_samples.size() < cfg.sample_cap)
                     r.conflict_positive_samples.push_back(make_sample(snap));
@@ -299,38 +300,57 @@ void cross_validate(DerivationResult& r,
 } // namespace
 
 std::vector<DerivationResult> derive_signatures(const DerivationConfig& cfg) {
-    SeedIndex idx;
-    idx.pixel   = known_pixel_hashes();    // value copy (cheap; few hundred entries)
-    idx.compute = known_compute_hashes();
+    // v0.22.1: ground truth = current resolved_group of every profile.
+    // The seed map (known_pixel_hashes / known_compute_hashes) gave us
+    // an initial classification at Layer-1, but the matcher + discovery
+    // cache + manual promotions have all extended it. We learn from the
+    // full live classification set, not the (potentially stale) seed.
 
-    // Set of groups present in either seed map.
-    std::unordered_set<int> groups_with_seed;
-    for (const auto& [_, g] : idx.pixel)   groups_with_seed.insert(static_cast<int>(g));
-    for (const auto& [_, g] : idx.compute) groups_with_seed.insert(static_cast<int>(g));
+    // Discover which groups have members in the live table by walking
+    // the seed maps AND the captured profile table for resolved_group
+    // values. The seed gives groups for empty profile tables (cold
+    // start); the profile table gives groups discovered at runtime.
+    std::unordered_set<int> groups_with_data;
+    {
+        const auto& pix = known_pixel_hashes();
+        const auto& cs  = known_compute_hashes();
+        for (const auto& [_, g] : pix) groups_with_data.insert(static_cast<int>(g));
+        for (const auto& [_, g] : cs)  groups_with_data.insert(static_cast<int>(g));
+        // Sample the profile table for any group present there too.
+        constexpr std::size_t kPageSize = 4096;
+        std::size_t offset = 0;
+        while (true) {
+            const auto page = pipeline::shader_profiles().list(std::nullopt, kPageSize, offset);
+            if (page.empty()) break;
+            for (const auto& p : page) {
+                if (p.resolved_group != GroupId::None)
+                    groups_with_data.insert(static_cast<int>(p.resolved_group));
+            }
+            if (page.size() < kPageSize) break;
+            offset += kPageSize;
+        }
+    }
 
     std::vector<DerivationResult> out;
-    out.reserve(groups_with_seed.size());
+    out.reserve(groups_with_data.size());
 
-    for (int g_int : groups_with_seed) {
+    for (int g_int : groups_with_data) {
         const auto g = static_cast<GroupId>(g_int);
         if (g == GroupId::None) continue;
 
-        // Members live in either map (pixel groups can't have compute
-        // members and vice versa under the current seed format; we pull
-        // from whichever map has them).
-        auto members = gather_seed_profiles(idx.pixel, g, /*is_compute_seed=*/false,
-                                            cfg.require_bind_count);
-        bool seed_is_compute = false;
-        if (members.empty()) {
-            members = gather_seed_profiles(idx.compute, g, true, cfg.require_bind_count);
-            seed_is_compute = true;
-        }
+        // Members = all profiles currently classified to this group.
+        // Subject to the require_bind_count filter (default false).
+        const auto members = gather_members_by_group(g, cfg.require_bind_count);
 
-        // Count seed members (regardless of parse status) for stat
-        // reporting.
+        // Seed count is informational only — how many of our members
+        // were classified by Layer-1 (CRC seed match)?
         std::size_t seed_count = 0;
-        for (const auto& [_, gg] : (seed_is_compute ? idx.compute : idx.pixel))
-            if (gg == g) ++seed_count;
+        {
+            const auto& pix = known_pixel_hashes();
+            const auto& cs  = known_compute_hashes();
+            for (const auto& [_, gg] : pix) if (gg == g) ++seed_count;
+            for (const auto& [_, gg] : cs)  if (gg == g) ++seed_count;
+        }
 
         DerivationResult r;
         r.group                 = g;
@@ -341,14 +361,14 @@ std::vector<DerivationResult> derive_signatures(const DerivationConfig& cfg) {
             r.candidate.group = g;
             r.candidate.name  = std::string("auto:") + group_name(g);
             r.notes = std::format(
-                "Skipped: only {} parsed member profiles (need >= {}).",
-                members.size(), cfg.min_members_for_derivation);
+                "Skipped: {} parsed members (need >= {}). Seed had {} hashes for this group.",
+                members.size(), cfg.min_members_for_derivation, seed_count);
             out.push_back(std::move(r));
             continue;
         }
 
         r.candidate = derive_signature_for(g, members, cfg);
-        cross_validate(r, members, idx, cfg);
+        cross_validate(r, cfg);
 
         r.notes = std::format(
             "true_pos={} miss={} conflict={} wild={} confidence={:.2f}{}",

@@ -73,7 +73,7 @@ namespace shadingway::ui
     namespace
     {
 
-        constexpr const char *kAddonVersionString = "0.22.0.0";
+        constexpr const char *kAddonVersionString = "0.22.1.0";
 
         const ImVec4 kDimText = ImVec4(0.65f, 0.65f, 0.65f, 1.0f);
         const ImVec4 kAccent = ImVec4(0.55f, 0.80f, 1.00f, 1.0f);
