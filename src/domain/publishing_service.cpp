@@ -94,8 +94,33 @@ void PublishingService::refresh_backbuffer_size() {
     uint32_t w = 0, h = 0;
     rt->get_screenshot_width_and_height(&w, &h);
     if (w == 0 || h == 0) return;
+
+    const uint32_t old_w = backbuffer_width_.load(std::memory_order_acquire);
+    const uint32_t old_h = backbuffer_height_.load(std::memory_order_acquire);
+    if (w == old_w && h == old_h) return;
+
     backbuffer_width_.store(w,  std::memory_order_release);
     backbuffer_height_.store(h, std::memory_order_release);
+
+    // Genuine resize (including the first time we learn the size). All
+    // owned textures are pinned to the OLD shape and were also bound
+    // into ReShade as such — clear them so the next observe_draw at
+    // the new resolution can re-allocate and re-bind cleanly. Also
+    // unbind from ReShade so it doesn't keep sampling a stale SRV.
+    if (old_w != 0 || old_h != 0) {
+        std::lock_guard lock(mutex_);
+        for (auto& [name, owned] : owned_) {
+            if (owned.bound && rt != nullptr) {
+                rt->update_texture_bindings(name.c_str(), {0}, {0});
+            }
+            release_owned_unlocked(owned);
+        }
+        ::shadingway::logging::info(
+            "publishing: backbuffer resized " +
+            std::to_string(old_w) + "x" + std::to_string(old_h) + " -> " +
+            std::to_string(w)     + "x" + std::to_string(h) +
+            "; cleared owned textures");
+    }
 }
 
 void PublishingService::on_destroy_runtime(reshade::api::effect_runtime* /*rt*/) {
@@ -142,17 +167,18 @@ bool PublishingService::ensure_owned_unlocked(
     auto* dev = device_.load(std::memory_order_acquire);
     if (dev == nullptr) return false;
 
-    // Re-use if shape unchanged.
-    if (owned.texture.handle != 0 &&
-        owned.src_width  == width  &&
-        owned.src_height == height &&
-        owned.src_format == format) {
-        return true;
-    }
-
-    // Shape changed (or first allocation). Release the old resource.
+    // Once allocated, the owned texture's shape is LOCKED. A draw whose
+    // source RT has a different width/height/format is skipped — never
+    // a realloc. Reallocating mid-session would invalidate the SRV
+    // handle we already published to ReShade and force a rebind, which
+    // is exactly the per-frame flood we saw in v0.30.7 (1310 binds in
+    // 14k frames at constant 4K). The backbuffer-resize handler
+    // (refresh_backbuffer_size) is responsible for clearing the lock
+    // when the swap chain actually changes shape.
     if (owned.texture.handle != 0) {
-        release_owned_unlocked(owned);
+        return owned.src_width  == width  &&
+               owned.src_height == height &&
+               owned.src_format == format;
     }
 
     // Allocate a new texture matching the source description.
@@ -249,6 +275,13 @@ void PublishingService::observe_draw(reshade::api::command_list* cmd_list,
                                     src_desc.texture.width,
                                     src_desc.texture.height,
                                     src_desc.texture.format)) {
+            // The owned texture is already locked to a different shape
+            // (typically a different DXGI format at the same resolution
+            // — common when the same group fires across multiple
+            // g-buffer formats). Skipping rather than realloc'ing is
+            // the whole point of the lock; just count it so the gate
+            // is observable.
+            skipped_shape_mismatch_.fetch_add(1, std::memory_order_relaxed);
             continue;
         }
 
@@ -301,6 +334,7 @@ PublishingService::Stats PublishingService::stats() const {
     s.total_copies             = copies_total_.load(std::memory_order_acquire);
     s.total_bindings_published = bindings_published_.load(std::memory_order_acquire);
     s.skipped_size_mismatch    = skipped_size_mismatch_.load(std::memory_order_acquire);
+    s.skipped_shape_mismatch   = skipped_shape_mismatch_.load(std::memory_order_acquire);
     s.backbuffer_width         = backbuffer_width_.load(std::memory_order_acquire);
     s.backbuffer_height        = backbuffer_height_.load(std::memory_order_acquire);
     s.runtime_attached         = runtime_.load(std::memory_order_acquire) != nullptr;

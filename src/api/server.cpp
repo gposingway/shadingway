@@ -390,6 +390,7 @@ void register_routes(httplib::Server& svr) {
             {"total_copies",             stats.total_copies},
             {"total_bindings_published", stats.total_bindings_published},
             {"skipped_size_mismatch",    stats.skipped_size_mismatch},
+            {"skipped_shape_mismatch",   stats.skipped_shape_mismatch},
             {"backbuffer_width",         stats.backbuffer_width},
             {"backbuffer_height",        stats.backbuffer_height},
             {"runtime_attached",         stats.runtime_attached},

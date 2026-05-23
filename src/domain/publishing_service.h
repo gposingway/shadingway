@@ -78,6 +78,7 @@ public:
         uint64_t    total_copies             = 0;
         uint64_t    total_bindings_published = 0;
         uint64_t    skipped_size_mismatch    = 0;
+        uint64_t    skipped_shape_mismatch   = 0;
         uint32_t    backbuffer_width         = 0;
         uint32_t    backbuffer_height        = 0;
         bool        runtime_attached         = false;
@@ -135,7 +136,8 @@ private:
     // gating until we do.
     std::atomic<uint32_t>                           backbuffer_width_  {0};
     std::atomic<uint32_t>                           backbuffer_height_ {0};
-    std::atomic<uint64_t>                           skipped_size_mismatch_ {0};
+    std::atomic<uint64_t>                           skipped_size_mismatch_  {0};
+    std::atomic<uint64_t>                           skipped_shape_mismatch_ {0};
 };
 
 PublishingService& publishing_service();
