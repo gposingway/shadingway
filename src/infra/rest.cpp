@@ -10,6 +10,7 @@
 
 #include <filesystem>
 #include <fstream>
+#include <sstream>
 #include <string>
 #include <string_view>
 
@@ -88,18 +89,7 @@ std::optional<domain::ShaderGroup> resolve_group_by_name(std::string_view name) 
     return std::nullopt;
 }
 
-SeedLoadResult parse_rest_ini(const std::filesystem::path& path,
-                              SeedLoadResult::Source source) {
-    SeedLoadResult out;
-    out.source      = source;
-    out.source_path = path;
-
-    std::ifstream in(path);
-    if (!in) {
-        out.warnings.push_back("could not open " + path.string());
-        return out;
-    }
-
+void parse_rest_ini_stream(std::istream& in, SeedLoadResult& out) {
     std::unordered_map<int, domain::ShaderGroup>      group_id_by_number;
     std::unordered_map<int, std::vector<uint32_t>>    pixel_lists;
     std::unordered_map<int, std::vector<uint32_t>>    compute_lists;
@@ -146,7 +136,20 @@ SeedLoadResult parse_rest_ini(const std::filesystem::path& path,
         if (it == group_id_by_number.end()) continue;
         for (auto h : hashes) out.compute_hashes[h] = it->second;
     }
+}
 
+SeedLoadResult parse_rest_ini(const std::filesystem::path& path,
+                              SeedLoadResult::Source source) {
+    SeedLoadResult out;
+    out.source      = source;
+    out.source_path = path;
+
+    std::ifstream in(path);
+    if (!in) {
+        out.warnings.push_back("could not open " + path.string());
+        return out;
+    }
+    parse_rest_ini_stream(in, out);
     return out;
 }
 
@@ -201,6 +204,15 @@ RestPresence detect_rest() {
 }
 
 const RestPresence& cached_rest_presence() { return g_last_rest_presence; }
+
+SeedLoadResult parse_seed_text(const std::string& ini_text,
+                                SeedLoadResult::Source source) {
+    SeedLoadResult out;
+    out.source = source;
+    std::istringstream in(ini_text);
+    parse_rest_ini_stream(in, out);
+    return out;
+}
 
 SeedLoadResult load_seed() {
     const auto cfg = state_repository().configuration();

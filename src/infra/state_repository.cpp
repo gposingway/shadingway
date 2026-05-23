@@ -42,6 +42,7 @@ namespace {
 
 nlohmann::json configuration_to_json(const domain::Configuration& c) {
     return {
+        {"enabled",                  c.enabled()},
         {"seed_ini_path",            c.seed_ini_path()},
         {"rest_ini_path",            c.rest_ini_path()},
         {"rest_addon_path",          c.rest_addon_path()},
@@ -51,6 +52,8 @@ nlohmann::json configuration_to_json(const domain::Configuration& c) {
 }
 
 void configuration_from_json(const nlohmann::json& j, domain::Configuration& c) {
+    if (j.contains("enabled") && j["enabled"].is_boolean())
+        c.set_enabled(j["enabled"].get<bool>());
     if (j.contains("seed_ini_path") && j["seed_ini_path"].is_string())
         c.set_seed_ini_path(j["seed_ini_path"].get<std::string>());
     if (j.contains("rest_ini_path") && j["rest_ini_path"].is_string())
@@ -336,6 +339,32 @@ std::vector<domain::Shader> StateRepository::list_shaders(
         out.push_back(s);
     }
     return out;
+}
+
+StateRepository::ReclassifyReport StateRepository::reclassify_all(
+    const std::function<domain::Classification(
+        const domain::ShaderId&, const domain::DxbcFeatures&)>& classifier) {
+    std::lock_guard lock(mutex_);
+    ReclassifyReport r;
+    for (auto& [_, s] : shaders_) {
+        ++r.total;
+        const auto old_c = s.classification();
+        const auto new_c = classifier(s.id(), s.features());
+
+        const bool g_changed = (old_c.group      != new_c.group);
+        const bool p_changed = (old_c.provenance != new_c.provenance);
+        if (!g_changed && !p_changed) continue;
+
+        if (g_changed) ++r.changed_group;
+        if (p_changed) ++r.changed_provenance;
+        if (old_c.group == domain::ShaderGroup::None &&
+            new_c.group != domain::ShaderGroup::None) ++r.resolved_now;
+        if (old_c.group != domain::ShaderGroup::None &&
+            new_c.group == domain::ShaderGroup::None) ++r.resolved_before;
+
+        s.set_classification(new_c);
+    }
+    return r;
 }
 
 std::size_t StateRepository::shader_count() const {

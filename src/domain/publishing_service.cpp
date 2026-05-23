@@ -328,6 +328,32 @@ void PublishingService::observe_draw(reshade::api::command_list* cmd_list,
 // Stats
 // ─────────────────────────────────────────────────────────────────────
 
+bool PublishingService::request_reload_effects() {
+    auto* rt = runtime_.load(std::memory_order_acquire);
+    if (rt == nullptr) return false;
+    rt->reload_effect_next_frame(nullptr);
+    return true;
+}
+
+std::size_t PublishingService::reset_all() {
+    auto* rt = runtime_.load(std::memory_order_acquire);
+    std::lock_guard lock(mutex_);
+    std::size_t unbound = 0;
+    for (auto& [name, owned] : owned_) {
+        if (owned.bound && rt != nullptr) {
+            rt->update_texture_bindings(name.c_str(), {0}, {0});
+            ++unbound;
+        }
+        release_owned_unlocked(owned);
+    }
+    // Update the Surface aggregates so the HTTP view reflects the reset.
+    for (const auto& e : table_) {
+        ::shadingway::infra::state_repository().mutate_surface(e.name,
+            [](Surface& s) { s.set_unbound(); });
+    }
+    return unbound;
+}
+
 PublishingService::Stats PublishingService::stats() const {
     Stats s;
     s.surface_count            = table_.size();

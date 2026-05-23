@@ -104,6 +104,25 @@ void apply_debug_logging() {
         shadingway::infra::state_repository().configuration().debug_logging());
 }
 
+void apply_enabled() {
+    const bool now =
+        shadingway::infra::state_repository().configuration().enabled();
+    const bool was = shadingway::infra::addon_enabled();
+    if (now == was) return;
+    shadingway::infra::set_addon_enabled(now);
+    if (!now) {
+        // Disabling: release every owned texture + unbind from ReShade
+        // so nothing samples a frozen SRV. Captures stop immediately
+        // because every event handler is gated on the same flag.
+        const auto unbound = shadingway::domain::publishing_service().reset_all();
+        shadingway::logging::info(
+            std::string("addon DISABLED — released ") +
+            std::to_string(unbound) + " surface binding(s)");
+    } else {
+        shadingway::logging::info("addon ENABLED");
+    }
+}
+
 } // namespace shadingway::composition
 
 namespace {
@@ -116,6 +135,10 @@ void on_addon_load() {
 
     // Apply Configuration.debug_logging now so subsequent boot logs honour it.
     shadingway::composition::apply_debug_logging();
+
+    // Sync the master enable flag to its persisted value so a session
+    // that ended disabled stays disabled across launches.
+    shadingway::composition::apply_enabled();
 
     shadingway::composition::wire_classification_service();
     shadingway::composition::apply_publishing_mode();

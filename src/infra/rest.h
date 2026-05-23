@@ -61,4 +61,11 @@ const char* seed_source_name(SeedLoadResult::Source s);
 //      Layer-2 signatures)
 SeedLoadResult load_seed();
 
+// Parse REST INI text directly (no file I/O). Used by
+// POST /api/v1/seed/upload so callers can swap the seed without
+// touching the filesystem. Source defaults to ShadingwayIni; pass
+// an explicit value to mark provenance differently.
+SeedLoadResult parse_seed_text(const std::string& ini_text,
+                                SeedLoadResult::Source source = SeedLoadResult::Source::ShadingwayIni);
+
 } // namespace shadingway::infra

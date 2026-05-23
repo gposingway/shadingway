@@ -34,6 +34,16 @@ PublishingModeOverride parse_publishing_mode_override(const std::string& s);
 
 class Configuration {
 public:
+    // ── Master kill switch ──
+    // When false, every hot-path ReShade event handler short-circuits
+    // before doing meaningful work (pipeline classify, on_draw bridge,
+    // publishing capture). Logging stays on so /api/v1/logs still
+    // works. Used to flip the addon "inert" without unloading it,
+    // which is essential while iterating on perf or testing whether
+    // an unrelated issue is Shadingway's fault.
+    bool                   enabled() const { return enabled_; }
+    void                   set_enabled(bool on) { enabled_ = on; }
+
     // ── Path overrides ──
     const std::string& seed_ini_path()   const { return seed_ini_path_; }
     const std::string& rest_ini_path()   const { return rest_ini_path_; }
@@ -51,6 +61,7 @@ public:
     void set_debug_logging(bool on)                              { debug_logging_ = on; }
 
 private:
+    bool                    enabled_                  = true;
     std::string             seed_ini_path_;
     std::string             rest_ini_path_;
     std::string             rest_addon_path_;

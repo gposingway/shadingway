@@ -65,6 +65,23 @@ public:
     std::size_t shader_count() const;
     void clear_shaders();
 
+    // Re-runs classification against every shader in the repository
+    // using the supplied callable (typically
+    // domain::classification_service().classify). Used by
+    // /api/v1/control/reclassify and /api/v1/seed/upload to apply
+    // seed/library changes to already-discovered shaders without
+    // waiting for D3D to re-create pipelines.
+    struct ReclassifyReport {
+        std::size_t total              = 0;
+        std::size_t changed_group      = 0;
+        std::size_t changed_provenance = 0;
+        std::size_t resolved_now       = 0;  // None → some group
+        std::size_t resolved_before    = 0;  // some group → None
+    };
+    ReclassifyReport reclassify_all(
+        const std::function<domain::Classification(
+            const domain::ShaderId&, const domain::DxbcFeatures&)>& classifier);
+
     // ── Surface repository ──
 
     domain::Surface& upsert_surface(const std::string& name, domain::SurfaceKind kind);

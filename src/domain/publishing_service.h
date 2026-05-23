@@ -71,6 +71,18 @@ public:
     // (single virtual call). Called once per present from reshade_bridge.
     void refresh_backbuffer_size();
 
+    // Release every owned texture and unbind all SRVs from ReShade.
+    // Next valid observe_draw re-allocates and re-publishes. Used by
+    // /api/v1/publishing/reset to recover from a stale surface state.
+    // Returns the number of surfaces that were unbound.
+    std::size_t reset_all();
+
+    // Ask ReShade to recompile every effect on the next frame. Cheap
+    // borrow of our cached runtime handle for /api/v1/control/
+    // reload-effects so we don't need a separate runtime registry.
+    // Returns false if no runtime is attached.
+    bool request_reload_effects();
+
     // ── Diagnostics ──────────────────────────────────────────────────
 
     struct Stats {

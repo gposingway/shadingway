@@ -32,6 +32,13 @@
 
 namespace shadingway::infra {
 
+// Master enable flag. Default true so the addon behaves identically
+// to v0.30.10 until someone flips it via /api/v1/config.
+std::atomic<bool> g_addon_enabled{true};
+
+void set_addon_enabled(bool on) { g_addon_enabled.store(on, std::memory_order_release); }
+bool addon_enabled()            { return g_addon_enabled.load(std::memory_order_acquire); }
+
 namespace {
 
 // ─────────────────────────────────────────────────────────────────────
@@ -193,6 +200,7 @@ void on_init_pipeline(reshade::api::device* /*dev*/,
                        uint32_t subobject_count,
                        const reshade::api::pipeline_subobject* subobjects,
                        reshade::api::pipeline pipeline_handle) {
+    if (!g_addon_enabled.load(std::memory_order_acquire)) return;
     for (uint32_t i = 0; i < subobject_count; ++i) {
         const auto& sub = subobjects[i];
         const bool is_pixel   = (sub.type == reshade::api::pipeline_subobject_type::pixel_shader);
@@ -245,6 +253,7 @@ void on_reset_command_list(reshade::api::command_list* cmd_list) {
 void on_bind_pipeline(reshade::api::command_list* cmd_list,
                       reshade::api::pipeline_stage stages,
                       reshade::api::pipeline pipeline_handle) {
+    if (!g_addon_enabled.load(std::memory_order_acquire)) return;
     auto* state = state_for(cmd_list);
     if (state == nullptr) return;
     using reshade::api::pipeline_stage;
@@ -260,6 +269,7 @@ void on_bind_render_targets(reshade::api::command_list* cmd_list,
                              uint32_t count,
                              const reshade::api::resource_view* rtvs,
                              reshade::api::resource_view /*dsv*/) {
+    if (!g_addon_enabled.load(std::memory_order_acquire)) return;
     auto* state = state_for(cmd_list);
     if (state == nullptr) return;
     const uint32_t n = std::min<uint32_t>(count, static_cast<uint32_t>(kMaxRts));
@@ -273,6 +283,7 @@ void on_bind_render_targets(reshade::api::command_list* cmd_list,
 bool on_draw(reshade::api::command_list* cmd_list,
              uint32_t /*vertex_count*/, uint32_t /*instance_count*/,
              uint32_t /*first_vertex*/, uint32_t /*first_instance*/) {
+    if (!g_addon_enabled.load(std::memory_order_acquire)) return false;
     auto* state = state_for(cmd_list);
     if (state == nullptr || state->active_ps_handle == 0) return false;
 
@@ -309,6 +320,7 @@ bool on_draw_indexed(reshade::api::command_list* cmd_list,
 
 bool on_dispatch(reshade::api::command_list* cmd_list,
                   uint32_t /*x*/, uint32_t /*y*/, uint32_t /*z*/) {
+    if (!g_addon_enabled.load(std::memory_order_acquire)) return false;
     auto* state = state_for(cmd_list);
     if (state == nullptr || state->active_cs_handle == 0) return false;
 
@@ -330,6 +342,7 @@ bool on_dispatch(reshade::api::command_list* cmd_list,
 // + counters; refreshes the cached backbuffer size for the publishing
 // resolution gate.
 void on_reshade_present(reshade::api::effect_runtime* /*runtime*/) {
+    if (!g_addon_enabled.load(std::memory_order_acquire)) return;
     state_repository().mutate_session([](domain::Session& s) {
         s.note_present();
         // Bootstrapping → Discovering on first present.

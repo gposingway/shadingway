@@ -20,4 +20,10 @@ void apply_publishing_mode();
 // Apply Configuration.debug_logging to the logging gate. Idempotent.
 void apply_debug_logging();
 
+// Apply Configuration.enabled to the bridge's master flag. When the
+// flag transitions true → false we also release every published
+// surface so community shaders don't keep sampling a frozen SRV.
+// Idempotent.
+void apply_enabled();
+
 } // namespace shadingway::composition

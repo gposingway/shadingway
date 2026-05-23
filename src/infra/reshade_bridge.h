@@ -30,4 +30,11 @@ void unregister_reshade_events();
 void start_background_workers();
 void stop_background_workers();
 
+// Master enable flag mirrored from Configuration.enabled. Read on
+// every hot-path event handler (single atomic load — no lock). When
+// false the handlers bail before doing meaningful work. Drives the
+// addon's "make it inert" toggle for testing / perf isolation.
+void set_addon_enabled(bool on);
+bool addon_enabled();
+
 } // namespace shadingway::infra

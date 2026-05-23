@@ -224,6 +224,7 @@ nlohmann::json to_json(const domain::Shader& s) {
 
 nlohmann::json to_json(const domain::Configuration& c) {
     return {
+        {"enabled",                  c.enabled()},
         {"seed_ini_path",            c.seed_ini_path()},
         {"rest_ini_path",            c.rest_ini_path()},
         {"rest_addon_path",          c.rest_addon_path()},
@@ -380,6 +381,17 @@ void register_routes(httplib::Server& svr) {
         send_json(res, to_json(*s));
     });
 
+    // Release all owned textures + unbind every published SRV from
+    // ReShade. Next valid observe_draw re-allocates and re-publishes.
+    // Useful when a surface is suspected stale (e.g. after a long
+    // session, after resolution toggling, or to verify the publish
+    // pipeline is doing what we think it is).
+    svr.Post("/api/v1/publishing/reset",
+             [](const httplib::Request&, httplib::Response& res) {
+        const auto unbound = domain::publishing_service().reset_all();
+        send_json(res, {{"unbound", unbound}});
+    });
+
     // ── Publishing ──
     svr.Get("/api/v1/publishing", [](const httplib::Request&, httplib::Response& res) {
         const auto stats = domain::publishing_service().stats();
@@ -423,8 +435,13 @@ void register_routes(httplib::Server& svr) {
         bool seed_changed     = false;
         bool publishing_changed = false;
         bool debug_changed    = false;
+        bool enabled_changed  = false;
 
         infra::state_repository().mutate_configuration([&](domain::Configuration& c) {
+            if (body.contains("enabled") && body["enabled"].is_boolean()) {
+                const auto v = body["enabled"].get<bool>();
+                if (v != c.enabled()) { c.set_enabled(v); enabled_changed = true; }
+            }
             if (body.contains("seed_ini_path") && body["seed_ini_path"].is_string()) {
                 const auto v = body["seed_ini_path"].get<std::string>();
                 if (v != c.seed_ini_path()) { c.set_seed_ini_path(v); seed_changed = true; }
@@ -460,6 +477,7 @@ void register_routes(httplib::Server& svr) {
         });
 
         if (debug_changed)      composition::apply_debug_logging();
+        if (enabled_changed)    composition::apply_enabled();
         if (seed_changed)       composition::wire_classification_service();
         if (publishing_changed) composition::apply_publishing_mode();
 
@@ -471,6 +489,7 @@ void register_routes(httplib::Server& svr) {
                 {"seed_reloaded",          seed_changed},
                 {"publishing_re_evaluated", publishing_changed},
                 {"debug_toggled",          debug_changed},
+                {"enabled_toggled",        enabled_changed},
             }},
             {"persisted",          persisted},
         });
@@ -484,6 +503,70 @@ void register_routes(httplib::Server& svr) {
         nlohmann::json arr = nlohmann::json::array();
         for (const auto& sig : lib) arr.push_back(to_json(sig));
         send_json(res, {{"count", arr.size()}, {"items", arr}});
+    });
+
+    // Upload INI text in the request body. Parses, swaps the seed
+    // maps in ClassificationService, and re-runs classification across
+    // every already-known shader so the change applies immediately —
+    // no file copy, no addon reload. Accept either Content-Type:
+    // text/plain or application/octet-stream; the body IS the INI.
+    svr.Post("/api/v1/seed/upload",
+             [](const httplib::Request& req, httplib::Response& res) {
+        if (req.body.empty()) {
+            send_error(res, 400, "empty body; expected REST INI content");
+            return;
+        }
+
+        auto seed = infra::parse_seed_text(req.body,
+                                            infra::SeedLoadResult::Source::ShadingwayIni);
+        const bool any = !seed.pixel_hashes.empty() || !seed.compute_hashes.empty();
+
+        auto& cs = domain::classification_service();
+        const std::size_t pixel_n   = seed.pixel_hashes.size();
+        const std::size_t compute_n = seed.compute_hashes.size();
+        cs.set_seed_provenance(
+            std::string("uploaded:") + infra::seed_source_name(seed.source),
+            std::filesystem::path{},
+            seed.warnings,
+            seed.attempted_paths);
+        cs.set_seed_pixel(std::move(seed.pixel_hashes));
+        cs.set_seed_compute(std::move(seed.compute_hashes));
+
+        // Auto-reclassify so the upload actually changes something.
+        // ?reclassify=false on the query string opts out.
+        bool reclassify = true;
+        if (req.has_param("reclassify") &&
+            req.get_param_value("reclassify") == "false") reclassify = false;
+
+        infra::StateRepository::ReclassifyReport rep{};
+        if (reclassify) {
+            rep = infra::state_repository().reclassify_all(
+                [&](const domain::ShaderId& id, const domain::DxbcFeatures& f) {
+                    return cs.classify(id, f);
+                });
+        }
+
+        ::shadingway::logging::info(
+            std::string("seed: uploaded ") +
+            std::to_string(pixel_n) + " pixel + " +
+            std::to_string(compute_n) + " compute hashes via API" +
+            (reclassify ? "; reclassified " + std::to_string(rep.changed_group) +
+                          " shaders" : ""));
+
+        send_json(res, {
+            {"loaded", {
+                {"pixel_hashes",   pixel_n},
+                {"compute_hashes", compute_n},
+                {"warnings",       cs.seed_load_warnings()},
+            }},
+            {"reclassified", reclassify ? nlohmann::json{
+                {"total",              rep.total},
+                {"changed_group",      rep.changed_group},
+                {"resolved_now",       rep.resolved_now},
+                {"resolved_before",    rep.resolved_before},
+            } : nlohmann::json(nullptr)},
+            {"empty_seed", !any},
+        });
     });
 
     // ── Seed ──
@@ -583,11 +666,62 @@ void register_routes(httplib::Server& svr) {
         });
     });
 
+    // Convenience shortcuts for the master enable flag — avoids having
+    // to PUT the full configuration just to flip a bool.
+    svr.Post("/api/v1/control/enable", [](const httplib::Request&, httplib::Response& res) {
+        infra::state_repository().mutate_configuration(
+            [](domain::Configuration& c) { c.set_enabled(true); });
+        composition::apply_enabled();
+        infra::state_repository().save();
+        send_json(res, {{"enabled", true}});
+    });
+    svr.Post("/api/v1/control/disable", [](const httplib::Request&, httplib::Response& res) {
+        infra::state_repository().mutate_configuration(
+            [](domain::Configuration& c) { c.set_enabled(false); });
+        composition::apply_enabled();
+        infra::state_repository().save();
+        send_json(res, {{"enabled", false}});
+    });
+
+    // Re-run classification against every shader in the repository
+    // using the CURRENT seed + signature library. Lets a /config or
+    // /seed/upload change actually take effect on already-discovered
+    // shaders without waiting for new init_pipeline events from D3D.
+    svr.Post("/api/v1/control/reclassify",
+             [](const httplib::Request&, httplib::Response& res) {
+        const auto& cs = domain::classification_service();
+        const auto rep = infra::state_repository().reclassify_all(
+            [&](const domain::ShaderId& id, const domain::DxbcFeatures& f) {
+                return cs.classify(id, f);
+            });
+        send_json(res, {
+            {"total",              rep.total},
+            {"changed_group",      rep.changed_group},
+            {"changed_provenance", rep.changed_provenance},
+            {"resolved_now",       rep.resolved_now},
+            {"resolved_before",    rep.resolved_before},
+        });
+    });
+
+    // Drop the shader repository. Next D3D init_pipeline events
+    // repopulate it; for FFXIV that usually means a zone change is
+    // required to see meaningful re-population (most shaders are
+    // created at boot). Mostly a clean-slate diagnostic.
+    svr.Post("/api/v1/control/reset-shaders",
+             [](const httplib::Request&, httplib::Response& res) {
+        const auto before = infra::state_repository().shader_count();
+        infra::state_repository().clear_shaders();
+        send_json(res, {{"cleared", before}});
+    });
+
     svr.Post("/api/v1/control/reload-effects",
              [](const httplib::Request&, httplib::Response& res) {
-        // ReShade-side reload routing lands when reshade_bridge gains
-        // a runtime handle. Placeholder for now so the endpoint exists.
-        send_json(res, {{"ok", true}, {"note", "deferred — runtime handle wiring pending"}});
+        const bool queued = domain::publishing_service().request_reload_effects();
+        send_json(res, {
+            {"ok",       queued},
+            {"note",     queued ? "queued; takes effect next frame"
+                                : "no effect runtime attached"},
+        });
     });
 
     // ── Diagnostics ──
@@ -683,6 +817,64 @@ void register_routes(httplib::Server& svr) {
     svr.Post("/api/v1/state/persist", [](const httplib::Request&, httplib::Response& res) {
         const bool ok = infra::state_repository().save();
         send_json(res, {{"ok", ok}, {"path", infra::state_repository().file_path().string()}});
+    });
+
+    // Re-read shadingway-state.json from disk and overwrite the in-
+    // memory aggregates. Useful when you've hand-edited the state
+    // file or want to roll back to the last persisted snapshot
+    // without restarting the addon.
+    svr.Post("/api/v1/state/reload", [](const httplib::Request&, httplib::Response& res) {
+        infra::state_repository().load();
+        // Configuration may have changed on disk — re-apply consumers.
+        composition::apply_debug_logging();
+        composition::apply_enabled();
+        composition::apply_publishing_mode();
+        send_json(res, {
+            {"shader_count",  infra::state_repository().shader_count()},
+            {"configuration", to_json(infra::state_repository().configuration())},
+            {"path",          infra::state_repository().file_path().string()},
+        });
+    });
+
+    // ── Index ──
+    // Self-documenting list of every endpoint we expose. Useful as a
+    // smoke test (curl / | jq '.endpoints | length') and as a TOC for
+    // anyone exploring the API.
+    svr.Get("/api/v1/", [](const httplib::Request&, httplib::Response& res) {
+        send_json(res, {
+            {"version", "v1"},
+            {"endpoints", nlohmann::json::array({
+                "GET    /api/v1/",
+                "GET    /api/v1/health",
+                "GET    /api/v1/session",
+                "GET    /api/v1/shaders[?group=&limit=]",
+                "GET    /api/v1/shaders/{sha256}",
+                "GET    /api/v1/surfaces",
+                "GET    /api/v1/surfaces/{name}",
+                "GET    /api/v1/config",
+                "PUT    /api/v1/config              (merge JSON; hot-reloads dependents)",
+                "GET    /api/v1/seed",
+                "POST   /api/v1/seed/upload[?reclassify=true|false]  (body: INI text)",
+                "GET    /api/v1/rest",
+                "GET    /api/v1/signatures",
+                "GET    /api/v1/training",
+                "GET    /api/v1/training/preview",
+                "POST   /api/v1/training/run",
+                "POST   /api/v1/publishing/reset",
+                "GET    /api/v1/publishing",
+                "GET    /api/v1/control",
+                "POST   /api/v1/control/enable",
+                "POST   /api/v1/control/disable",
+                "POST   /api/v1/control/reclassify",
+                "POST   /api/v1/control/reset-shaders",
+                "POST   /api/v1/control/reload-effects",
+                "GET    /api/v1/diagnostics",
+                "GET    /api/v1/logs[?limit=&since_seq=]",
+                "GET    /api/v1/state",
+                "POST   /api/v1/state/persist",
+                "POST   /api/v1/state/reload",
+            })},
+        });
     });
 }
 
