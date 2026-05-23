@@ -45,6 +45,12 @@ extern "C" __declspec(dllexport) const char *DESCRIPTION =
 
 namespace shadingway::composition {
 
+// Forward decl: apply_publishing_mode calls apply_ui_bypass at the
+// end so the cooperative-mode gate re-evaluates whenever the mode
+// settles. Definition lives further down with the other apply_*
+// helpers.
+void apply_ui_bypass();
+
 void wire_classification_service() {
     auto& cs = shadingway::domain::classification_service();
 
@@ -109,6 +115,10 @@ void apply_publishing_mode() {
     // Mirror to the publishing service's atomic so hot-path observers
     // don't need a Session copy under the repo mutex per draw.
     shadingway::domain::publishing_service().set_publishing_mode(chosen);
+    // UI bypass shares the cooperative-mode discipline: when REST owns
+    // publishing, REST also owns the render_effects-before-HUD trigger.
+    // Re-apply now that the mode has been settled.
+    apply_ui_bypass();
 }
 
 void apply_debug_logging() {
@@ -117,9 +127,23 @@ void apply_debug_logging() {
 }
 
 void apply_ui_bypass() {
-    const bool on =
+    // Both the user's intent (Configuration.ui_bypass_enabled) AND the
+    // cooperative-mode discipline gate the service. When REST is
+    // present we defer to REST's own bypass instead of competing for
+    // the same render_effects call site.
+    const auto cfg_on =
         shadingway::infra::state_repository().configuration().ui_bypass_enabled();
-    shadingway::domain::ui_bypass_service().set_enabled(on);
+    const auto mode =
+        shadingway::infra::state_repository().session().publishing_mode();
+    const bool cooperative =
+        (mode == shadingway::domain::PublishingMode::Cooperative);
+    const bool effective = cfg_on && !cooperative;
+    shadingway::domain::ui_bypass_service().set_enabled(effective);
+
+    if (cfg_on && cooperative) {
+        shadingway::logging::info(
+            "ui_bypass: deferring to REST (cooperative publishing mode)");
+    }
 }
 
 void apply_enabled() {

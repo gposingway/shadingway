@@ -69,10 +69,13 @@ private:
     std::string             rest_addon_path_;
     PublishingModeOverride  publishing_mode_override_ = PublishingModeOverride::Auto;
     bool                    debug_logging_            = false;
-    // Default OFF — meddling with frame composition is opt-in. The
-    // user (or composition::apply_ui_bypass on REST detection) decides
-    // when to enable. Persisted across launches.
-    bool                    ui_bypass_enabled_        = false;
+    // Default ON — without this, ReShade post-processing (DoF / bloom /
+    // colour grading) runs at end-of-frame on a back buffer that
+    // already contains the FFXIV HUD, so the HUD gets blurred. The
+    // bypass fixes that. composition::apply_ui_bypass still gates it
+    // OFF when REST is detected (cooperative mode) — REST owns the
+    // bypass there.
+    bool                    ui_bypass_enabled_        = true;
 };
 
 } // namespace shadingway::domain
