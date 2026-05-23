@@ -9,7 +9,7 @@
 
 // ImGui must be included BEFORE reshade.hpp (which transitively includes
 // reshade_overlay.hpp). The overlay header defines inline wrappers in the
-// ImGui namespace that reference ImGui types — those need to be declared
+// ImGui namespace that reference ImGui types - those need to be declared
 // first or the wrappers won't compile.
 //
 // ReShade requires ImTextureID == ImU64 (8 bytes). ImGui v1.91.8's default

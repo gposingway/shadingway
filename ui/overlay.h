@@ -14,4 +14,9 @@ namespace shadingway::ui {
 void register_overlay();
 void unregister_overlay();
 
+// Runtime lifecycle hooks for overlay-owned GPU resources (icon atlas).
+// Called by pipeline::event_router::on_(init|destroy)_effect_runtime.
+void on_init_effect_runtime(reshade::api::effect_runtime* runtime);
+void on_destroy_effect_runtime(reshade::api::effect_runtime* runtime);
+
 } // namespace shadingway::ui

@@ -70,13 +70,13 @@ uniform bool ShowDiagnostic <
 // The texture-binding is populated by shadingway via
 // `runtime->update_texture_bindings("ALBEDO_PROBE", srv, srv_srgb)` once a
 // probe is configured AND has captured at least one frame. Until then this
-// reads as zero — covered by the ShowDiagnostic red-fill below.
+// reads as zero - covered by the ShowDiagnostic red-fill below.
 //
 // CAVEAT: the red-fill diagnostic fires whenever every channel of the
 // sampled texel is exactly zero. A bound-but-currently-black RT (e.g., the
 // camera is pointed at the skybox void) will also trigger the diagnostic.
 // If you see red WHILE the probe API reports binding_active=true and
-// copy_count>0, the probe is working — you're just sampling black pixels.
+// copy_count>0, the probe is working - you're just sampling black pixels.
 // Try Mode 4 (A only) to disambiguate: an unbound texture has zero alpha
 // everywhere; a real RT usually has some non-zero alpha somewhere.
 texture ProbeTex : ALBEDO_PROBE;

@@ -1,0 +1,72 @@
+{
+  "schema_version": 1,
+  "note": "Maps REST-published uniform names (e.g. mat_Proj) to Shadingway promoted-constant canonical names. Cross-referenced against REST-FFXIV/ReshadeEffectShaderToggler.ini [Group5_Constants] and the live constant_discovery catalog. The 9 pixel-shader hashes that REST uses to trigger Group5 capture are the same 9 hashes Shadingway classifies as GroupId::Transforms (known_hashes.cpp).",
+  "aliases": [
+    {
+      "rest_name": "mat_View",
+      "candidates": [
+        "g_PS_ViewMatrix",
+        "g_VS_ViewMatrix",
+        "g_ViewMatrix",
+        "mat_View"
+      ],
+      "transpose": false,
+      "note": "REST captures at byte offset 0 of the Transforms CB (cb_slot 2 descriptor view). Inferred RDEF name follows the g_PS_*Matrix convention confirmed by g_PS_ViewProjectionInverseMatrix."
+    },
+    {
+      "rest_name": "mat_ViewInv",
+      "candidates": [
+        "g_PS_ViewInverseMatrix",
+        "g_VS_ViewInverseMatrix",
+        "g_ViewInverseMatrix",
+        "mat_ViewInv"
+      ],
+      "transpose": false,
+      "note": "REST captures at byte offset 48 of the Transforms CB. 48 bytes wide in REST's layout suggests 4x3 packing for the view inverse; Shadingway's RDEF will resolve actual dimensions."
+    },
+    {
+      "rest_name": "mat_ViewProj",
+      "candidates": [
+        "g_PS_ViewProjectionMatrix",
+        "g_VS_ViewProjectionMatrix",
+        "g_ViewProjectionMatrix",
+        "mat_ViewProj"
+      ],
+      "transpose": false,
+      "note": "REST captures at byte offset 96 of the Transforms CB. Inferred name."
+    },
+    {
+      "rest_name": "mat_ViewProjInv",
+      "candidates": [
+        "g_PS_ViewProjectionInverseMatrix",
+        "g_VS_ViewProjectionInverseMatrix",
+        "g_ViewProjectionInverseMatrix",
+        "mat_ViewProjInv"
+      ],
+      "transpose": false,
+      "note": "CONFIRMED — g_PS_ViewProjectionInverseMatrix is currently promoted in the live session (4x4 floats, 64 bytes). Corresponds to REST's mat_ViewProjInv at byte offset 160 of the Transforms CB."
+    },
+    {
+      "rest_name": "mat_ProjInv",
+      "candidates": [
+        "g_PS_ProjectionInverseMatrix",
+        "g_VS_ProjectionInverseMatrix",
+        "g_ProjectionInverseMatrix",
+        "mat_ProjInv"
+      ],
+      "transpose": false,
+      "note": "REST captures at byte offset 224 of the Transforms CB. Inferred name."
+    },
+    {
+      "rest_name": "mat_Proj",
+      "candidates": [
+        "g_PS_ProjectionMatrix",
+        "g_VS_ProjectionMatrix",
+        "g_ProjectionMatrix",
+        "mat_Proj"
+      ],
+      "transpose": false,
+      "note": "REST captures at byte offset 352 of the Transforms CB. Inferred name (note: REST's INI has a gap from offset 288 to 352, suggesting an additional unexposed matrix sits at 288)."
+    }
+  ]
+}

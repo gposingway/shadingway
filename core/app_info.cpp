@@ -48,4 +48,15 @@ const char* resolve_effective_mode_string() {
     }
 }
 
+bool publishing_armed() {
+    const auto s = current_settings();
+    switch (s.mode.force) {
+        case ForcedMode::Cooperative: return false;
+        case ForcedMode::Standalone:  return true;
+        case ForcedMode::Auto:
+        default:
+            return !get_rest_info().detected;
+    }
+}
+
 } // namespace shadingway::core

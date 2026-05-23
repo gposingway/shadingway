@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <Project DefaultTargets="Build" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
   <PropertyGroup>
-    <Version>0.17.4.0</Version>
+    <Version>0.18.5.0</Version>
   </PropertyGroup>
   <PropertyGroup>
     <TargetName>shadingway</TargetName>
@@ -188,6 +188,7 @@
     <ClInclude Include="core\rendering_steady.h" />
     <ClInclude Include="core\module_id.h" />
     <ClInclude Include="core\display_info.h" />
+    <ClInclude Include="core\effect_signals.h" />
     <ClInclude Include="core\instrumentation_server.h" />
     <ClInclude Include="core\live_state.h" />
     <ClInclude Include="core\logging.h" />
@@ -199,6 +200,8 @@
     <ClInclude Include="extraction\constant_extraction.h" />
     <ClInclude Include="extraction\extraction_manager.h" />
     <ClInclude Include="extraction\layout_discoverer.h" />
+    <ClInclude Include="extraction\matrix_classifier.h" />
+    <ClInclude Include="extraction\rest_alias_registry.h" />
     <ClInclude Include="extraction\rt_census.h" />
     <ClInclude Include="extraction\srv_census.h" />
     <ClInclude Include="extraction\ui_bypass.h" />
@@ -230,6 +233,8 @@
     <ClInclude Include="pipeline\shader_profile.h" />
     <ClInclude Include="training\training_session.h" />
     <ClInclude Include="ui\overlay.h" />
+    <ClInclude Include="ui\icon_atlas.h" />
+    <ClInclude Include="ui\icons_data.h" />
   </ItemGroup>
   <ItemGroup>
     <ClCompile Include="dllmain.cpp" />
@@ -248,6 +253,7 @@
     <ClCompile Include="core\module_id.cpp" />
     <ClCompile Include="core\diagnostics_worker.cpp" />
     <ClCompile Include="core\display_info.cpp" />
+    <ClCompile Include="core\effect_signals.cpp" />
     <ClCompile Include="core\instrumentation_server.cpp" />
     <ClCompile Include="core\live_state.cpp" />
     <ClCompile Include="core\logging.cpp" />
@@ -259,6 +265,8 @@
     <ClCompile Include="extraction\constant_extraction.cpp" />
     <ClCompile Include="extraction\extraction_manager.cpp" />
     <ClCompile Include="extraction\layout_discoverer.cpp" />
+    <ClCompile Include="extraction\matrix_classifier.cpp" />
+    <ClCompile Include="extraction\rest_alias_registry.cpp" />
     <ClCompile Include="extraction\rt_census.cpp" />
     <ClCompile Include="extraction\srv_census.cpp" />
     <ClCompile Include="extraction\ui_bypass.cpp" />
@@ -288,6 +296,7 @@
     <ClCompile Include="pipeline\shader_profile.cpp" />
     <ClCompile Include="training\training_session.cpp" />
     <ClCompile Include="ui\overlay.cpp" />
+    <ClCompile Include="ui\icon_atlas.cpp" />
   </ItemGroup>
   <ItemGroup>
     <None Include="vcpkg.json" />

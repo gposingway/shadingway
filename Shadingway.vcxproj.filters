@@ -79,6 +79,9 @@
     <ClInclude Include="core\display_info.h">
       <Filter>Header Files\core</Filter>
     </ClInclude>
+    <ClInclude Include="core\effect_signals.h">
+      <Filter>Header Files\core</Filter>
+    </ClInclude>
     <ClInclude Include="core\instrumentation_server.h">
       <Filter>Header Files\core</Filter>
     </ClInclude>
@@ -122,6 +125,12 @@
       <Filter>Header Files\extraction</Filter>
     </ClInclude>
     <ClInclude Include="extraction\layout_discoverer.h">
+      <Filter>Header Files\extraction</Filter>
+    </ClInclude>
+    <ClInclude Include="extraction\matrix_classifier.h">
+      <Filter>Header Files\extraction</Filter>
+    </ClInclude>
+    <ClInclude Include="extraction\rest_alias_registry.h">
       <Filter>Header Files\extraction</Filter>
     </ClInclude>
     <ClInclude Include="extraction\rt_census.h">
@@ -208,6 +217,12 @@
     <ClInclude Include="ui\overlay.h">
       <Filter>Header Files\ui</Filter>
     </ClInclude>
+    <ClInclude Include="ui\icon_atlas.h">
+      <Filter>Header Files\ui</Filter>
+    </ClInclude>
+    <ClInclude Include="ui\icons_data.h">
+      <Filter>Header Files\ui</Filter>
+    </ClInclude>
   </ItemGroup>
   <ItemGroup>
     <ClCompile Include="dllmain.cpp">
@@ -226,6 +241,9 @@
       <Filter>Source Files\core</Filter>
     </ClCompile>
     <ClCompile Include="core\display_info.cpp">
+      <Filter>Source Files\core</Filter>
+    </ClCompile>
+    <ClCompile Include="core\effect_signals.cpp">
       <Filter>Source Files\core</Filter>
     </ClCompile>
     <ClCompile Include="core\instrumentation_server.cpp">
@@ -271,6 +289,12 @@
       <Filter>Source Files\extraction</Filter>
     </ClCompile>
     <ClCompile Include="extraction\layout_discoverer.cpp">
+      <Filter>Source Files\extraction</Filter>
+    </ClCompile>
+    <ClCompile Include="extraction\matrix_classifier.cpp">
+      <Filter>Source Files\extraction</Filter>
+    </ClCompile>
+    <ClCompile Include="extraction\rest_alias_registry.cpp">
       <Filter>Source Files\extraction</Filter>
     </ClCompile>
     <ClCompile Include="extraction\rt_census.cpp">
@@ -346,6 +370,9 @@
       <Filter>Source Files\pipeline</Filter>
     </ClCompile>
     <ClCompile Include="ui\overlay.cpp">
+      <Filter>Source Files\ui</Filter>
+    </ClCompile>
+    <ClCompile Include="ui\icon_atlas.cpp">
       <Filter>Source Files\ui</Filter>
     </ClCompile>
   </ItemGroup>
