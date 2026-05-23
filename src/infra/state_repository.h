@@ -17,6 +17,7 @@
 #include "../domain/session.h"
 #include "../domain/shader.h"
 #include "../domain/surface.h"
+#include "signature_evaluator.h"
 
 #include <filesystem>
 #include <functional>
@@ -82,6 +83,18 @@ public:
         const std::function<domain::Classification(
             const domain::ShaderId&, const domain::DxbcFeatures&)>& classifier);
 
+    // ── Persisted Layer-2 signatures ──
+    //
+    // The library of *derived* signatures that survives across sessions
+    // — what /api/v1/training/run installs. Hand-curated builtins are
+    // re-applied from code on each boot; only derived signatures live
+    // here. The classification_service reads both at startup and on
+    // hot-reload.
+    std::vector<infra::GroupSignature> persisted_signatures() const;
+    void add_persisted_signature(infra::GroupSignature sig);
+    bool remove_persisted_signature(const std::string& name);
+    void clear_persisted_signatures();
+
     // ── Surface repository ──
 
     domain::Surface& upsert_surface(const std::string& name, domain::SurfaceKind kind);
@@ -96,6 +109,7 @@ private:
     domain::Session                               session_;
     std::unordered_map<std::string, domain::Shader>  shaders_;     // keyed by hex(sha256)
     std::unordered_map<std::string, domain::Surface> surfaces_;    // keyed by name
+    std::vector<infra::GroupSignature>            persisted_signatures_;
 
     static std::string sha_key(const pipeline::Sha256Digest& sha);
 };

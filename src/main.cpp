@@ -46,7 +46,14 @@ namespace shadingway::composition {
 
 void wire_classification_service() {
     auto& cs = shadingway::domain::classification_service();
-    cs.set_signature_library(shadingway::infra::builtin_signatures());
+
+    // Active library = hand-curated builtins + persisted derived sigs.
+    // Builtins are recompiled in; persisted sigs survive across runs
+    // because they're the training output we want to keep.
+    auto library = shadingway::infra::builtin_signatures();
+    const auto persisted = shadingway::infra::state_repository().persisted_signatures();
+    for (const auto& s : persisted) library.push_back(s);
+    cs.set_signature_library(std::move(library));
 
     auto seed = shadingway::infra::load_seed();
     cs.set_seed_provenance(
@@ -59,7 +66,8 @@ void wire_classification_service() {
     shadingway::logging::info(
         std::string("seed source: ") + cs.seed_source_name() +
         " (" + std::to_string(cs.seed_pixel_count()) + " pixel + " +
-        std::to_string(cs.seed_compute_count()) + " compute hashes)");
+        std::to_string(cs.seed_compute_count()) + " compute hashes) + " +
+        std::to_string(persisted.size()) + " persisted signature(s)");
 }
 
 void apply_publishing_mode() {

@@ -30,6 +30,7 @@
 #include <atomic>
 #include <memory>
 #include <thread>
+#include <unordered_set>
 
 namespace shadingway::api {
 
@@ -499,10 +500,49 @@ void register_routes(httplib::Server& svr) {
     // List the Layer-2 signature library. Useful for inspecting which
     // hand-curated + derived signatures are currently installed.
     svr.Get("/api/v1/signatures", [](const httplib::Request&, httplib::Response& res) {
-        const auto& lib = domain::classification_service().signature_library();
+        const auto& lib       = domain::classification_service().signature_library();
+        const auto  persisted = infra::state_repository().persisted_signatures();
+        // Mark whether each library entry is persisted (i.e. derived
+        // and stored in shadingway-state.json) or a hand-curated
+        // builtin recompiled in from code.
+        std::unordered_set<std::string> persisted_names;
+        for (const auto& s : persisted) persisted_names.insert(s.name);
+
         nlohmann::json arr = nlohmann::json::array();
-        for (const auto& sig : lib) arr.push_back(to_json(sig));
-        send_json(res, {{"count", arr.size()}, {"items", arr}});
+        for (const auto& sig : lib) {
+            auto doc = to_json(sig);
+            doc["persisted"] = persisted_names.count(sig.name) > 0;
+            arr.push_back(std::move(doc));
+        }
+        send_json(res, {
+            {"count",           arr.size()},
+            {"persisted_count", persisted.size()},
+            {"builtin_count",   lib.size() - persisted.size()},
+            {"items",           arr},
+        });
+    });
+
+    // Retire a persisted (derived) signature by name. Useful when a
+    // training cycle installed something that turned out to be wrong.
+    // Builtin signatures cannot be removed via the API — they're
+    // recompiled into the addon. Triggers a save so the deletion
+    // sticks across launches.
+    svr.Delete(R"(/api/v1/signatures/([^/]+))",
+               [](const httplib::Request& req, httplib::Response& res) {
+        const auto name = req.matches[1].str();
+        const bool removed = infra::state_repository().remove_persisted_signature(name);
+        if (removed) {
+            // Re-build the active library so classification stops
+            // matching against the retired signature on next draw.
+            composition::wire_classification_service();
+            infra::state_repository().save();
+        }
+        send_json(res, {
+            {"name",    name},
+            {"removed", removed},
+            {"note",    removed ? "active library rebuilt; save persisted"
+                                : "no persisted signature with that name"},
+        });
     });
 
     // Upload INI text in the request body. Parses, swaps the seed
@@ -647,13 +687,19 @@ void register_routes(httplib::Server& svr) {
             });
             if (r.acceptable) {
                 domain::classification_service().install_signature(r.candidate);
+                infra::state_repository().add_persisted_signature(r.candidate);
                 ++installed;
             }
         }
+        // Atomic-write the state so the install survives a crash; no
+        // wait-for-graceful-shutdown semantics here.
+        if (installed > 0) infra::state_repository().save();
+
         send_json(res, {
             {"derived_count",        results.size()},
             {"installed",            installed},
             {"results",              arr},
+            {"persisted",            installed > 0},
         });
     });
 
@@ -857,6 +903,7 @@ void register_routes(httplib::Server& svr) {
                 "POST   /api/v1/seed/upload[?reclassify=true|false]  (body: INI text)",
                 "GET    /api/v1/rest",
                 "GET    /api/v1/signatures",
+                "DELETE /api/v1/signatures/{name}    (retires a persisted/derived sig)",
                 "GET    /api/v1/training",
                 "GET    /api/v1/training/preview",
                 "POST   /api/v1/training/run",

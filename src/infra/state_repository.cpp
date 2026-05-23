@@ -9,6 +9,7 @@
 
 #include <nlohmann/json.hpp>
 
+#include <algorithm>
 #include <filesystem>
 #include <fstream>
 
@@ -65,6 +66,118 @@ void configuration_from_json(const nlohmann::json& j, domain::Configuration& c) 
             domain::parse_publishing_mode_override(j["publishing_mode_override"].get<std::string>()));
     if (j.contains("debug_logging") && j["debug_logging"].is_boolean())
         c.set_debug_logging(j["debug_logging"].get<bool>());
+}
+
+// ── GroupSignature persistence ────────────────────────────────────────
+//
+// Mirror of the predicate structure to/from JSON. Kept here (instead
+// of in server.cpp's to_json helpers) because state_repository owns
+// persistence; the API just reads off snapshots.
+
+const char* shader_type_req_name(infra::ShaderTypeRequirement r) {
+    switch (r) {
+        case infra::ShaderTypeRequirement::Any:     return "any";
+        case infra::ShaderTypeRequirement::Pixel:   return "pixel";
+        case infra::ShaderTypeRequirement::Compute: return "compute";
+    }
+    return "any";
+}
+infra::ShaderTypeRequirement parse_shader_type_req(const std::string& s) {
+    if (s == "pixel")   return infra::ShaderTypeRequirement::Pixel;
+    if (s == "compute") return infra::ShaderTypeRequirement::Compute;
+    return infra::ShaderTypeRequirement::Any;
+}
+
+pipeline::DxbcComponentType parse_component_type(const std::string& s) {
+    if (s == "uint")  return pipeline::DxbcComponentType::UInt32;
+    if (s == "sint")  return pipeline::DxbcComponentType::SInt32;
+    if (s == "float") return pipeline::DxbcComponentType::Float32;
+    return pipeline::DxbcComponentType::Unknown;
+}
+
+nlohmann::json signature_to_json(const infra::GroupSignature& sig) {
+    nlohmann::json req_out = nlohmann::json::array();
+    for (const auto& p : sig.required_outputs) req_out.push_back({
+        {"semantic_name",  p.semantic_name},
+        {"register_index", p.register_index},
+        {"component_mask", p.component_mask},
+        {"component_type", pipeline::component_type_name(p.component_type)},
+        {"label",          p.label},
+    });
+    nlohmann::json req_in = nlohmann::json::array();
+    for (const auto& p : sig.required_inputs) req_in.push_back({
+        {"semantic_name",  p.semantic_name},
+        {"register_index", p.register_index},
+        {"label",          p.label},
+    });
+    nlohmann::json doc = {
+        {"name",              sig.name},
+        {"group",             domain::group_name(sig.group)},
+        {"rationale",         sig.rationale},
+        {"shader_type",       shader_type_req_name(sig.shader_type)},
+        {"confidence",        sig.confidence},
+        {"min_bytecode_size", sig.min_bytecode_size},
+        {"max_bytecode_size", sig.max_bytecode_size},
+        {"required_outputs",  req_out},
+        {"required_inputs",   req_in},
+    };
+    if (sig.exact_output_count) doc["exact_output_count"] = *sig.exact_output_count;
+    if (sig.min_output_count)   doc["min_output_count"]   = *sig.min_output_count;
+    if (sig.max_output_count)   doc["max_output_count"]   = *sig.max_output_count;
+    if (sig.min_input_count)    doc["min_input_count"]    = *sig.min_input_count;
+    if (sig.max_input_count)    doc["max_input_count"]    = *sig.max_input_count;
+    return doc;
+}
+
+infra::GroupSignature signature_from_json(const nlohmann::json& j) {
+    infra::GroupSignature sig;
+    if (j.contains("name") && j["name"].is_string()) sig.name = j["name"].get<std::string>();
+    if (j.contains("group") && j["group"].is_string()) {
+        if (const auto g = domain::parse_group(j["group"].get<std::string>()); g.has_value())
+            sig.group = *g;
+    }
+    if (j.contains("rationale") && j["rationale"].is_string()) sig.rationale = j["rationale"].get<std::string>();
+    if (j.contains("shader_type") && j["shader_type"].is_string())
+        sig.shader_type = parse_shader_type_req(j["shader_type"].get<std::string>());
+    if (j.contains("confidence") && j["confidence"].is_number_integer())
+        sig.confidence = j["confidence"].get<int>();
+    if (j.contains("min_bytecode_size") && j["min_bytecode_size"].is_number_integer())
+        sig.min_bytecode_size = j["min_bytecode_size"].get<std::size_t>();
+    if (j.contains("max_bytecode_size") && j["max_bytecode_size"].is_number_integer())
+        sig.max_bytecode_size = j["max_bytecode_size"].get<std::size_t>();
+    if (j.contains("exact_output_count") && j["exact_output_count"].is_number_integer())
+        sig.exact_output_count = j["exact_output_count"].get<std::size_t>();
+    if (j.contains("min_output_count") && j["min_output_count"].is_number_integer())
+        sig.min_output_count = j["min_output_count"].get<std::size_t>();
+    if (j.contains("max_output_count") && j["max_output_count"].is_number_integer())
+        sig.max_output_count = j["max_output_count"].get<std::size_t>();
+    if (j.contains("min_input_count") && j["min_input_count"].is_number_integer())
+        sig.min_input_count = j["min_input_count"].get<std::size_t>();
+    if (j.contains("max_input_count") && j["max_input_count"].is_number_integer())
+        sig.max_input_count = j["max_input_count"].get<std::size_t>();
+
+    if (j.contains("required_outputs") && j["required_outputs"].is_array()) {
+        for (const auto& p : j["required_outputs"]) {
+            infra::OutputPredicate op;
+            if (p.contains("semantic_name") && p["semantic_name"].is_string()) op.semantic_name = p["semantic_name"];
+            if (p.contains("register_index") && p["register_index"].is_number_integer()) op.register_index = p["register_index"];
+            if (p.contains("component_mask") && p["component_mask"].is_number_integer()) op.component_mask = p["component_mask"];
+            if (p.contains("component_type") && p["component_type"].is_string())
+                op.component_type = parse_component_type(p["component_type"].get<std::string>());
+            if (p.contains("label") && p["label"].is_string()) op.label = p["label"];
+            sig.required_outputs.push_back(std::move(op));
+        }
+    }
+    if (j.contains("required_inputs") && j["required_inputs"].is_array()) {
+        for (const auto& p : j["required_inputs"]) {
+            infra::InputPredicate ip;
+            if (p.contains("semantic_name") && p["semantic_name"].is_string()) ip.semantic_name = p["semantic_name"];
+            if (p.contains("register_index") && p["register_index"].is_number_integer()) ip.register_index = p["register_index"];
+            if (p.contains("label") && p["label"].is_string()) ip.label = p["label"];
+            sig.required_inputs.push_back(std::move(ip));
+        }
+    }
+    return sig;
 }
 
 nlohmann::json shader_to_json(const domain::Shader& s) {
@@ -204,6 +317,7 @@ void StateRepository::load() {
     session_  = domain::Session{};
     shaders_.clear();
     surfaces_.clear();
+    persisted_signatures_.clear();
 
     const auto path = file_path();
     if (!std::filesystem::exists(path)) {
@@ -229,6 +343,12 @@ void StateRepository::load() {
                 shaders_.emplace(sha_key(shader.id().sha256), std::move(shader));
             }
         }
+
+        if (doc.contains("installed_signatures") && doc["installed_signatures"].is_array()) {
+            for (const auto& entry : doc["installed_signatures"]) {
+                persisted_signatures_.push_back(signature_from_json(entry));
+            }
+        }
         // surfaces persistence intentionally minimal — their state is
         // mostly transient capture metadata; rebuilt on next session.
 
@@ -252,6 +372,11 @@ bool StateRepository::save() const {
     nlohmann::json shaders = nlohmann::json::array();
     for (const auto& [_, s] : shaders_) shaders.push_back(shader_to_json(s));
     doc["shaders"] = shaders;
+
+    nlohmann::json sigs = nlohmann::json::array();
+    for (const auto& s : persisted_signatures_) sigs.push_back(signature_to_json(s));
+    doc["installed_signatures"] = sigs;
+
     // Surfaces are recomputed at runtime — not persisted in v0.30.
 
     try {
@@ -280,6 +405,39 @@ void StateRepository::mutate_configuration(
     const std::function<void(domain::Configuration&)>& fn) {
     std::lock_guard lock(mutex_);
     fn(configuration_);
+}
+
+// ── Persisted signatures ──
+
+std::vector<infra::GroupSignature> StateRepository::persisted_signatures() const {
+    std::lock_guard lock(mutex_);
+    return persisted_signatures_;
+}
+
+void StateRepository::add_persisted_signature(infra::GroupSignature sig) {
+    std::lock_guard lock(mutex_);
+    // Idempotent on name: if an entry with the same name already
+    // exists, replace it. Otherwise the list would grow each time
+    // /training/run re-derived the same group.
+    for (auto& existing : persisted_signatures_) {
+        if (existing.name == sig.name) { existing = std::move(sig); return; }
+    }
+    persisted_signatures_.push_back(std::move(sig));
+}
+
+bool StateRepository::remove_persisted_signature(const std::string& name) {
+    std::lock_guard lock(mutex_);
+    const auto before = persisted_signatures_.size();
+    persisted_signatures_.erase(
+        std::remove_if(persisted_signatures_.begin(), persisted_signatures_.end(),
+                       [&](const infra::GroupSignature& s) { return s.name == name; }),
+        persisted_signatures_.end());
+    return persisted_signatures_.size() != before;
+}
+
+void StateRepository::clear_persisted_signatures() {
+    std::lock_guard lock(mutex_);
+    persisted_signatures_.clear();
 }
 
 // ── Session ──
