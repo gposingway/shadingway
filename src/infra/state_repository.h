@@ -13,6 +13,7 @@
 
 #pragma once
 
+#include "../domain/configuration.h"
 #include "../domain/session.h"
 #include "../domain/shader.h"
 #include "../domain/surface.h"
@@ -40,6 +41,11 @@ public:
 
     // Persistence file path (resolved at first access).
     std::filesystem::path file_path() const;
+
+    // ── Configuration ──
+
+    domain::Configuration configuration() const;
+    void mutate_configuration(const std::function<void(domain::Configuration&)>& fn);
 
     // ── Session ──
 
@@ -69,6 +75,7 @@ public:
 
 private:
     mutable std::mutex                            mutex_;
+    domain::Configuration                         configuration_;
     domain::Session                               session_;
     std::unordered_map<std::string, domain::Shader>  shaders_;     // keyed by hex(sha256)
     std::unordered_map<std::string, domain::Surface> surfaces_;    // keyed by name

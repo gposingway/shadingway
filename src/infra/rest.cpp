@@ -4,7 +4,9 @@
 
 #include "rest.h"
 
+#include "addon_paths.h"
 #include "logging.h"
+#include "state_repository.h"
 
 #include <filesystem>
 #include <fstream>
@@ -146,20 +148,45 @@ namespace {
 RestPresence g_last_rest_presence;
 }
 
+namespace {
+
+// Resolve a configured override:
+//   "" → default (addon_dir / fallback_filename)
+//   absolute path → use as-is
+//   relative path → addon_dir / path
+std::filesystem::path resolve_override(const std::string& override_value,
+                                       const char* fallback_filename) {
+    if (override_value.empty()) return addon_path_for(fallback_filename);
+    std::filesystem::path p(override_value);
+    if (p.is_absolute()) return p;
+    return addon_directory().empty() ? p : (addon_directory() / p);
+}
+
+} // namespace
+
 RestPresence detect_rest() {
+    const auto cfg = state_repository().configuration();
+
     RestPresence out;
-    const auto addon64 = std::filesystem::absolute(kRestAddon64);
-    const auto addon32 = std::filesystem::absolute(kRestAddon32);
-    if (std::filesystem::exists(addon64)) {
-        out.detected = true;
-        out.addon_path = addon64;
-    } else if (std::filesystem::exists(addon32)) {
-        out.detected = true;
-        out.addon_path = addon32;
+
+    // Configured REST addon override wins if set; otherwise try both 64/32 filenames in addon dir.
+    if (!cfg.rest_addon_path().empty()) {
+        const auto p = resolve_override(cfg.rest_addon_path(), kRestAddon64);
+        if (std::filesystem::exists(p)) { out.detected = true; out.addon_path = p; }
+    } else {
+        const auto addon64 = addon_path_for(kRestAddon64);
+        const auto addon32 = addon_path_for(kRestAddon32);
+        if (!addon64.empty() && std::filesystem::exists(addon64)) {
+            out.detected = true;
+            out.addon_path = addon64;
+        } else if (!addon32.empty() && std::filesystem::exists(addon32)) {
+            out.detected = true;
+            out.addon_path = addon32;
+        }
     }
     if (out.detected) {
-        const auto ini = std::filesystem::absolute(kRestIni);
-        if (std::filesystem::exists(ini)) out.ini_path = ini;
+        const auto ini = resolve_override(cfg.rest_ini_path(), kRestIni);
+        if (!ini.empty() && std::filesystem::exists(ini)) out.ini_path = ini;
     }
     g_last_rest_presence = out;
     return out;
@@ -168,8 +195,15 @@ RestPresence detect_rest() {
 const RestPresence& cached_rest_presence() { return g_last_rest_presence; }
 
 SeedLoadResult load_seed() {
-    const auto sw = std::filesystem::absolute(kShadingwaySeed);
-    if (std::filesystem::exists(sw)) {
+    const auto cfg = state_repository().configuration();
+
+    // Resolution order:
+    //   1. configured seed_ini_path override
+    //   2. shadingway-seed-hashes.ini in addon_dir
+    //   3. configured rest_ini_path override
+    //   4. ReshadeEffectShaderToggler.ini in addon_dir
+    const auto sw   = resolve_override(cfg.seed_ini_path(), kShadingwaySeed);
+    if (!sw.empty() && std::filesystem::exists(sw)) {
         auto r = parse_rest_ini(sw, SeedLoadResult::Source::ShadingwayIni);
         if (!r.pixel_hashes.empty() || !r.compute_hashes.empty()) {
             ::shadingway::logging::info(
@@ -180,8 +214,8 @@ SeedLoadResult load_seed() {
         }
     }
 
-    const auto rest = std::filesystem::absolute(kRestIni);
-    if (std::filesystem::exists(rest)) {
+    const auto rest = resolve_override(cfg.rest_ini_path(), kRestIni);
+    if (!rest.empty() && std::filesystem::exists(rest)) {
         auto r = parse_rest_ini(rest, SeedLoadResult::Source::RestIni);
         if (!r.pixel_hashes.empty() || !r.compute_hashes.empty()) {
             ::shadingway::logging::info(
@@ -195,7 +229,9 @@ SeedLoadResult load_seed() {
     SeedLoadResult empty;
     empty.source = SeedLoadResult::Source::None;
     ::shadingway::logging::info(
-        "rest: no seed INI found; classification will rely on Layer-2 signatures alone");
+        std::string("rest: no seed INI found (tried '") + sw.string() +
+        "' and '" + rest.string() +
+        "'); classification will rely on Layer-2 signatures alone");
     return empty;
 }
 

@@ -7,7 +7,9 @@
 
 #include "server.h"
 
+#include "../composition.h"
 #include "../domain/classification_service.h"
+#include "../domain/configuration.h"
 #include "../domain/publishing_service.h"
 #include "../domain/session.h"
 #include "../domain/shader.h"
@@ -220,6 +222,16 @@ nlohmann::json to_json(const domain::Shader& s) {
     };
 }
 
+nlohmann::json to_json(const domain::Configuration& c) {
+    return {
+        {"seed_ini_path",            c.seed_ini_path()},
+        {"rest_ini_path",            c.rest_ini_path()},
+        {"rest_addon_path",          c.rest_addon_path()},
+        {"publishing_mode_override", domain::publishing_mode_override_name(c.publishing_mode_override())},
+        {"debug_logging",            c.debug_logging()},
+    };
+}
+
 nlohmann::json to_json(const domain::Counters& c) {
     return {
         {"presents",   c.presents},
@@ -378,6 +390,85 @@ void register_routes(httplib::Server& svr) {
             {"total_copies",             stats.total_copies},
             {"total_bindings_published", stats.total_bindings_published},
             {"runtime_attached",         stats.runtime_attached},
+        });
+    });
+
+    // ── Configuration ──
+    // User-controllable knobs persisted in shadingway-state.json.
+    svr.Get("/api/v1/config", [](const httplib::Request&, httplib::Response& res) {
+        send_json(res, to_json(infra::state_repository().configuration()));
+    });
+
+    // PUT-as-merge: only fields present in the body are touched. After
+    // applying changes we re-run the dependents (seed loader, REST
+    // detector, debug gate, publishing-mode gate) and persist.
+    svr.Put("/api/v1/config", [](const httplib::Request& req, httplib::Response& res) {
+        nlohmann::json body;
+        try {
+            body = nlohmann::json::parse(req.body);
+        } catch (const std::exception& e) {
+            send_error(res, 400, std::string("invalid JSON: ") + e.what());
+            return;
+        }
+        if (!body.is_object()) {
+            send_error(res, 400, "body must be a JSON object");
+            return;
+        }
+
+        // Track which subsystems need re-application.
+        bool seed_changed     = false;
+        bool publishing_changed = false;
+        bool debug_changed    = false;
+
+        infra::state_repository().mutate_configuration([&](domain::Configuration& c) {
+            if (body.contains("seed_ini_path") && body["seed_ini_path"].is_string()) {
+                const auto v = body["seed_ini_path"].get<std::string>();
+                if (v != c.seed_ini_path()) { c.set_seed_ini_path(v); seed_changed = true; }
+            }
+            if (body.contains("rest_ini_path") && body["rest_ini_path"].is_string()) {
+                const auto v = body["rest_ini_path"].get<std::string>();
+                if (v != c.rest_ini_path()) {
+                    c.set_rest_ini_path(v);
+                    seed_changed = true;          // REST INI is also a seed fallback
+                    publishing_changed = true;    // and used by REST detection
+                }
+            }
+            if (body.contains("rest_addon_path") && body["rest_addon_path"].is_string()) {
+                const auto v = body["rest_addon_path"].get<std::string>();
+                if (v != c.rest_addon_path()) {
+                    c.set_rest_addon_path(v);
+                    publishing_changed = true;
+                }
+            }
+            if (body.contains("publishing_mode_override") &&
+                body["publishing_mode_override"].is_string()) {
+                const auto o = domain::parse_publishing_mode_override(
+                    body["publishing_mode_override"].get<std::string>());
+                if (o != c.publishing_mode_override()) {
+                    c.set_publishing_mode_override(o);
+                    publishing_changed = true;
+                }
+            }
+            if (body.contains("debug_logging") && body["debug_logging"].is_boolean()) {
+                const auto v = body["debug_logging"].get<bool>();
+                if (v != c.debug_logging()) { c.set_debug_logging(v); debug_changed = true; }
+            }
+        });
+
+        if (debug_changed)      composition::apply_debug_logging();
+        if (seed_changed)       composition::wire_classification_service();
+        if (publishing_changed) composition::apply_publishing_mode();
+
+        const bool persisted = infra::state_repository().save();
+
+        send_json(res, {
+            {"configuration",      to_json(infra::state_repository().configuration())},
+            {"applied", {
+                {"seed_reloaded",          seed_changed},
+                {"publishing_re_evaluated", publishing_changed},
+                {"debug_toggled",          debug_changed},
+            }},
+            {"persisted",          persisted},
         });
     });
 

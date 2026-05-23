@@ -3,6 +3,7 @@
 
 #include "state_repository.h"
 
+#include "addon_paths.h"
 #include "logging.h"
 #include "sha256.h"
 
@@ -22,6 +23,10 @@ std::string StateRepository::sha_key(const pipeline::Sha256Digest& sha) {
 }
 
 std::filesystem::path StateRepository::file_path() const {
+    auto p = addon_path_for(kStateFilename);
+    if (!p.empty()) return p;
+    // Fallback only if the addon module wasn't resolved (test harness,
+    // not a real game session).
     return std::filesystem::absolute(kStateFilename);
 }
 
@@ -34,6 +39,30 @@ namespace {
 // persistence; the API just reads off snapshots. Keeping them
 // separate avoids leaking nlohmann::json into the public domain
 // headers.
+
+nlohmann::json configuration_to_json(const domain::Configuration& c) {
+    return {
+        {"seed_ini_path",            c.seed_ini_path()},
+        {"rest_ini_path",            c.rest_ini_path()},
+        {"rest_addon_path",          c.rest_addon_path()},
+        {"publishing_mode_override", domain::publishing_mode_override_name(c.publishing_mode_override())},
+        {"debug_logging",            c.debug_logging()},
+    };
+}
+
+void configuration_from_json(const nlohmann::json& j, domain::Configuration& c) {
+    if (j.contains("seed_ini_path") && j["seed_ini_path"].is_string())
+        c.set_seed_ini_path(j["seed_ini_path"].get<std::string>());
+    if (j.contains("rest_ini_path") && j["rest_ini_path"].is_string())
+        c.set_rest_ini_path(j["rest_ini_path"].get<std::string>());
+    if (j.contains("rest_addon_path") && j["rest_addon_path"].is_string())
+        c.set_rest_addon_path(j["rest_addon_path"].get<std::string>());
+    if (j.contains("publishing_mode_override") && j["publishing_mode_override"].is_string())
+        c.set_publishing_mode_override(
+            domain::parse_publishing_mode_override(j["publishing_mode_override"].get<std::string>()));
+    if (j.contains("debug_logging") && j["debug_logging"].is_boolean())
+        c.set_debug_logging(j["debug_logging"].get<bool>());
+}
 
 nlohmann::json shader_to_json(const domain::Shader& s) {
     nlohmann::json features;
@@ -168,6 +197,7 @@ domain::Shader shader_from_json(const nlohmann::json& j) {
 
 void StateRepository::load() {
     std::lock_guard lock(mutex_);
+    configuration_ = domain::Configuration{};
     session_  = domain::Session{};
     shaders_.clear();
     surfaces_.clear();
@@ -183,6 +213,9 @@ void StateRepository::load() {
         std::ifstream in(path);
         nlohmann::json doc;
         in >> doc;
+
+        if (doc.contains("configuration") && doc["configuration"].is_object())
+            configuration_from_json(doc["configuration"], configuration_);
 
         if (doc.contains("session") && doc["session"].is_object())
             session_from_json(doc["session"], session_);
@@ -210,6 +243,7 @@ bool StateRepository::save() const {
 
     nlohmann::json doc;
     doc["schema_version"] = 1;
+    doc["configuration"]  = configuration_to_json(configuration_);
     doc["session"]        = session_to_json(session_);
 
     nlohmann::json shaders = nlohmann::json::array();
@@ -230,6 +264,19 @@ bool StateRepository::save() const {
         ::shadingway::logging::error(std::string("state_repository: save failed: ") + e.what());
         return false;
     }
+}
+
+// ── Configuration ──
+
+domain::Configuration StateRepository::configuration() const {
+    std::lock_guard lock(mutex_);
+    return configuration_;
+}
+
+void StateRepository::mutate_configuration(
+    const std::function<void(domain::Configuration&)>& fn) {
+    std::lock_guard lock(mutex_);
+    fn(configuration_);
 }
 
 // ── Session ──

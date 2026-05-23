@@ -14,9 +14,12 @@
 #include "pch.h"
 
 #include "api/server.h"
+#include "composition.h"
 #include "domain/classification_service.h"
+#include "domain/configuration.h"
 #include "domain/publishing_service.h"
 #include "domain/session.h"
+#include "infra/addon_paths.h"
 #include "infra/logging.h"
 #include "infra/reshade_bridge.h"
 #include "infra/rest.h"
@@ -39,16 +42,12 @@ extern "C" __declspec(dllexport) const char *DESCRIPTION =
 // Addon lifecycle
 // ─────────────────────────────────────────────────────────────────────
 
-namespace {
+namespace shadingway::composition {
 
 void wire_classification_service() {
     auto& cs = shadingway::domain::classification_service();
-
-    // Layer-2 signatures: hand-written + (later, after training)
-    // derived ones.
     cs.set_signature_library(shadingway::infra::builtin_signatures());
 
-    // Layer-1 seed: parse REST INI format from the addon folder.
     auto seed = shadingway::infra::load_seed();
     cs.set_seed_provenance(
         shadingway::infra::seed_source_name(seed.source),
@@ -62,41 +61,63 @@ void wire_classification_service() {
         std::to_string(cs.seed_compute_count()) + " compute hashes)");
 }
 
-void detect_rest_set_publishing_mode() {
-    const auto rest = shadingway::infra::detect_rest();
-    if (rest.detected) {
-        shadingway::logging::info(
-            "REST detected at " + rest.addon_path.string() +
-            " — defaulting to cooperative publishing mode");
-        shadingway::infra::state_repository().mutate_session(
-            [](shadingway::domain::Session& s) {
-                s.set_publishing_mode(shadingway::domain::PublishingMode::Cooperative);
-            });
+void apply_publishing_mode() {
+    using shadingway::domain::PublishingMode;
+    using shadingway::domain::PublishingModeOverride;
+
+    const auto override_mode =
+        shadingway::infra::state_repository().configuration().publishing_mode_override();
+
+    PublishingMode chosen = PublishingMode::Standalone;
+    std::string reason;
+
+    if (override_mode != PublishingModeOverride::Auto) {
+        switch (override_mode) {
+            case PublishingModeOverride::Disabled:    chosen = PublishingMode::Disabled;    break;
+            case PublishingModeOverride::Standalone:  chosen = PublishingMode::Standalone;  break;
+            case PublishingModeOverride::Cooperative: chosen = PublishingMode::Cooperative; break;
+            default: break;
+        }
+        reason = std::string("config override = ") +
+                 shadingway::domain::publishing_mode_override_name(override_mode);
     } else {
-        shadingway::logging::info(
-            "REST not detected — defaulting to standalone publishing mode");
-        shadingway::infra::state_repository().mutate_session(
-            [](shadingway::domain::Session& s) {
-                s.set_publishing_mode(shadingway::domain::PublishingMode::Standalone);
-            });
+        const auto rest = shadingway::infra::detect_rest();
+        if (rest.detected) {
+            chosen = PublishingMode::Cooperative;
+            reason = "REST detected at " + rest.addon_path.string();
+        } else {
+            chosen = PublishingMode::Standalone;
+            reason = "REST not detected";
+        }
     }
+
+    shadingway::logging::info(
+        std::string("publishing mode = ") +
+        shadingway::domain::publishing_mode_name(chosen) + " (" + reason + ")");
+    shadingway::infra::state_repository().mutate_session(
+        [chosen](shadingway::domain::Session& s) { s.set_publishing_mode(chosen); });
 }
+
+void apply_debug_logging() {
+    shadingway::logging::set_debug_mode(
+        shadingway::infra::state_repository().configuration().debug_logging());
+}
+
+} // namespace shadingway::composition
+
+namespace {
 
 void on_addon_load() {
     shadingway::logging::info("Shadingway v0.30 — DDD rebuild starting");
 
-    // Load persisted state (empty stub for v0.30 phase 2).
+    // Load persisted state (configuration + session + shaders).
     shadingway::infra::state_repository().load();
 
-    // Mark the session as bootstrapping → discovering happens on first
-    // present.
-    shadingway::infra::state_repository().mutate_session(
-        [](shadingway::domain::Session&) {
-            // Session starts in Bootstrapping by default; nothing to set.
-        });
+    // Apply Configuration.debug_logging now so subsequent boot logs honour it.
+    shadingway::composition::apply_debug_logging();
 
-    wire_classification_service();
-    detect_rest_set_publishing_mode();
+    shadingway::composition::wire_classification_service();
+    shadingway::composition::apply_publishing_mode();
 
     // Build the semantic surface table + register Surfaces in the
     // repository so the HTTP API can list them from day one.
@@ -138,6 +159,9 @@ void on_addon_unload() {
 BOOL WINAPI DllMain(HMODULE hModule, DWORD reason, LPVOID) {
     switch (reason) {
     case DLL_PROCESS_ATTACH:
+        // Resolve the addon directory BEFORE anything else — every
+        // file lookup (seed INI, state JSON, REST scan) depends on it.
+        shadingway::infra::set_addon_module(hModule);
         if (!reshade::register_addon(hModule))
             return FALSE;
         on_addon_load();

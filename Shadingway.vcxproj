@@ -175,14 +175,17 @@
     </Link>
   </ItemDefinitionGroup>
   <ItemGroup>
+    <ClInclude Include="src\composition.h" />
     <ClInclude Include="src\framework.h" />
     <ClInclude Include="src\api\server.h" />
     <ClInclude Include="src\pch.h" />
     <ClInclude Include="src\domain\classification_service.h" />
+    <ClInclude Include="src\domain\configuration.h" />
     <ClInclude Include="src\domain\publishing_service.h" />
     <ClInclude Include="src\domain\session.h" />
     <ClInclude Include="src\domain\shader.h" />
     <ClInclude Include="src\domain\surface.h" />
+    <ClInclude Include="src\infra\addon_paths.h" />
     <ClInclude Include="src\infra\dxbc.h" />
     <ClInclude Include="src\infra\dxbc_rdef.h" />
     <ClInclude Include="src\infra\logging.h" />
@@ -208,10 +211,12 @@
       <PrecompiledHeader Condition="'$(Configuration)|$(Platform)'=='Release|x64'">Create</PrecompiledHeader>
     </ClCompile>
     <ClCompile Include="src\domain\classification_service.cpp" />
+    <ClCompile Include="src\domain\configuration.cpp" />
     <ClCompile Include="src\domain\publishing_service.cpp" />
     <ClCompile Include="src\domain\session.cpp" />
     <ClCompile Include="src\domain\shader.cpp" />
     <ClCompile Include="src\domain\surface.cpp" />
+    <ClCompile Include="src\infra\addon_paths.cpp" />
     <ClCompile Include="src\infra\dxbc.cpp" />
     <ClCompile Include="src\infra\dxbc_rdef.cpp" />
     <ClCompile Include="src\infra\logging.cpp" />
