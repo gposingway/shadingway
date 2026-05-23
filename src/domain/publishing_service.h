@@ -33,6 +33,7 @@
 
 #include <atomic>
 #include <mutex>
+#include <set>
 #include <string>
 #include <unordered_map>
 
@@ -67,6 +68,19 @@ public:
                       const reshade::api::resource_view* render_targets,
                       uint32_t render_target_count);
 
+    // Compute-path capture. Called from reshade_bridge::on_dispatch
+    // for every dispatch the ClassificationService can classify. The
+    // UAV array is the per-cmd_list compute-stage UAV binding snapshot
+    // maintained by the bridge via push_descriptors. Iterates the
+    // semantic table for entries whose `cs_uav_slot >= 0`, copies the
+    // bound UAV's underlying resource, and publishes the SRV. The copy
+    // is recorded BEFORE the dispatch on the GPU timeline, so we
+    // capture frame N-1's data (invisible at 60Hz).
+    void observe_dispatch(reshade::api::command_list* cmd_list,
+                          ShaderGroup current_group,
+                          const reshade::api::resource_view* uavs,
+                          uint32_t uav_count);
+
     // Refresh cached backbuffer dimensions from the runtime. Cheap
     // (single virtual call). Called once per present from reshade_bridge.
     void refresh_backbuffer_size();
@@ -99,11 +113,15 @@ public:
 
 private:
     // The semantic table: one entry per published Surface.
+    //
+    // Each entry has exactly one source: either a pixel-shader render
+    // target slot (`rt_index >= 0`) OR a compute-shader UAV slot
+    // (`cs_uav_slot >= 0`). The other field stays at -1.
     struct SemanticEntry {
         std::string         name;             // "NORMALS", "MATERIAL", etc.
         ShaderGroup         source_group;
-        int                 rt_index;          // for pixel-RT capture (-1 = not RT-based)
-        // (Compute/SRV path will be added later via additional fields.)
+        int                 rt_index;          // pixel-RT capture (-1 = N/A)
+        int                 cs_uav_slot;       // compute-UAV capture (-1 = N/A)
     };
 
     static std::vector<SemanticEntry> default_semantic_table();
@@ -150,6 +168,11 @@ private:
     std::atomic<uint32_t>                           backbuffer_height_ {0};
     std::atomic<uint64_t>                           skipped_size_mismatch_  {0};
     std::atomic<uint64_t>                           skipped_shape_mismatch_ {0};
+
+    // Per-group first-dispatch diagnostic log gate. Once a compute
+    // group has been seen at observe_dispatch, we log its full UAV
+    // slot map once and never again.
+    std::set<ShaderGroup>                           dispatch_logged_groups_;
 };
 
 PublishingService& publishing_service();

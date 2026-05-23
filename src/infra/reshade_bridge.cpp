@@ -94,13 +94,20 @@ domain::ShaderGroup pipeline_group(uint64_t pipeline_handle) {
 // __declspec(uuid(...)). The GUID is a random v4 — never reuse outside
 // this file.
 
-constexpr std::size_t kMaxRts = 8;
+constexpr std::size_t kMaxRts  = 8;
+constexpr std::size_t kMaxUavs = 8;   // DX11 caps compute UAVs at 8 (D3D11_PS_CS_UAV_REGISTER_COUNT)
 
 struct __declspec(uuid("4e6c1f9b-3a2d-4d51-9b6d-2f7c0c6f4a91")) CmdListState {
     uint64_t   active_ps_handle      = 0;
     uint64_t   active_cs_handle      = 0;
-    std::array<reshade::api::resource_view, kMaxRts> render_targets{};
+    std::array<reshade::api::resource_view, kMaxRts>  render_targets{};
     uint32_t   render_target_count   = 0;
+    // Compute-stage UAVs tracked from push_descriptors events. Used
+    // by on_dispatch to forward to PublishingService for MOTIONVECTORS
+    // and any future compute-path semantics. Persists across the
+    // cmd_list lifetime; reset on reset_command_list.
+    std::array<reshade::api::resource_view, kMaxUavs> cs_uavs{};
+    uint32_t   cs_uav_max_slot       = 0;  // highest slot ever touched +1
 };
 
 namespace {
@@ -265,6 +272,38 @@ void on_bind_pipeline(reshade::api::command_list* cmd_list,
     }
 }
 
+// Compute-stage UAVs land here via push_descriptors. ReShade fans
+// out the host's CSSetUnorderedAccessViews / OMSetRenderTargetsAndUAVs
+// through the pipeline-layout abstraction; we filter to compute stage
+// + UAV descriptor type and stash the bound views by slot. The
+// per-cmd_list snapshot is what observe_dispatch consults to figure
+// out which UAV carries MotionVectors output.
+void on_push_descriptors(reshade::api::command_list* cmd_list,
+                          reshade::api::shader_stage stages,
+                          reshade::api::pipeline_layout /*layout*/,
+                          uint32_t /*layout_param*/,
+                          const reshade::api::descriptor_table_update& update) {
+    if (!g_addon_enabled.load(std::memory_order_acquire)) return;
+    auto* state = state_for(cmd_list);
+    if (state == nullptr) return;
+
+    using ST = reshade::api::shader_stage;
+    if ((static_cast<uint32_t>(stages) & static_cast<uint32_t>(ST::compute)) == 0) return;
+
+    using DT = reshade::api::descriptor_type;
+    if (update.type != DT::unordered_access_view &&
+        update.type != DT::texture_unordered_access_view &&
+        update.type != DT::buffer_unordered_access_view) return;
+
+    const auto* views = static_cast<const reshade::api::resource_view*>(update.descriptors);
+    for (uint32_t i = 0; i < update.count; ++i) {
+        const uint32_t slot = update.binding + i;
+        if (slot >= kMaxUavs) continue;
+        state->cs_uavs[slot] = views[i];
+        if (slot + 1 > state->cs_uav_max_slot) state->cs_uav_max_slot = slot + 1;
+    }
+}
+
 void on_bind_render_targets(reshade::api::command_list* cmd_list,
                              uint32_t count,
                              const reshade::api::resource_view* rtvs,
@@ -332,9 +371,18 @@ bool on_dispatch(reshade::api::command_list* cmd_list,
             [frame](domain::Shader& s) { s.note_bind(frame); });
     }
 
-    ::shadingway::infra::state_repository().mutate_session(
-        [](domain::Session& s) { s.note_dispatch(); });
-    // Compute-SRV capture path (MOTIONVECTORS) lands in a later iter.
+    const auto group = pipeline_group(state->active_cs_handle);
+    if (group != domain::ShaderGroup::None) {
+        ::shadingway::infra::state_repository().mutate_session(
+            [](domain::Session& s) { s.note_dispatch(); });
+        ::shadingway::domain::publishing_service().observe_dispatch(
+            cmd_list, group,
+            state->cs_uavs.data(),
+            state->cs_uav_max_slot);
+    } else {
+        ::shadingway::infra::state_repository().mutate_session(
+            [](domain::Session& s) { s.note_dispatch(); });
+    }
     return false;
 }
 
@@ -409,6 +457,7 @@ void register_reshade_events() {
     reshade::register_event<reshade::addon_event::reset_command_list>(on_reset_command_list);
     reshade::register_event<reshade::addon_event::bind_pipeline>(on_bind_pipeline);
     reshade::register_event<reshade::addon_event::bind_render_targets_and_depth_stencil>(on_bind_render_targets);
+    reshade::register_event<reshade::addon_event::push_descriptors>(on_push_descriptors);
 
     // Hot path: per-draw / per-dispatch
     reshade::register_event<reshade::addon_event::draw>(on_draw);
@@ -433,6 +482,7 @@ void unregister_reshade_events() {
     reshade::unregister_event<reshade::addon_event::reset_command_list>(on_reset_command_list);
     reshade::unregister_event<reshade::addon_event::bind_pipeline>(on_bind_pipeline);
     reshade::unregister_event<reshade::addon_event::bind_render_targets_and_depth_stencil>(on_bind_render_targets);
+    reshade::unregister_event<reshade::addon_event::push_descriptors>(on_push_descriptors);
 
     reshade::unregister_event<reshade::addon_event::draw>(on_draw);
     reshade::unregister_event<reshade::addon_event::draw_indexed>(on_draw_indexed);

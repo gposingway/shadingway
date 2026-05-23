@@ -37,14 +37,19 @@ uint64_t fnv1a_hash_handle(uint64_t handle) {
 std::vector<PublishingService::SemanticEntry>
 PublishingService::default_semantic_table() {
     return {
-        {"NORMALS",                  ShaderGroup::Normals,                0},
-        {"MATERIAL",                 ShaderGroup::Normals,                1},
-        {"DECALS",                   ShaderGroup::DecalNormals,           0},
-        {"DECALS_WATER",             ShaderGroup::DecalNormalsWaterOnly,  0},
-        {"ALBEDO",                   ShaderGroup::DecalNormals,           2},
-        // MOTIONVECTORS — compute path; rt_index=-1 means "not RT-based".
-        // Capture path lands later.
-        {"MOTIONVECTORS",            ShaderGroup::MotionVectors,         -1},
+        // {name, group, rt_index, cs_uav_slot}
+        {"NORMALS",                  ShaderGroup::Normals,                0, -1},
+        {"MATERIAL",                 ShaderGroup::Normals,                1, -1},
+        {"DECALS",                   ShaderGroup::DecalNormals,           0, -1},
+        {"DECALS_WATER",             ShaderGroup::DecalNormalsWaterOnly,  0, -1},
+        {"ALBEDO",                   ShaderGroup::DecalNormals,           2, -1},
+        // MOTIONVECTORS — compute path. Initial guess: UAV slot 0 in
+        // the compute stage. v0.22's notes said the MV compute writes
+        // its RG16F output to root_param=3 slot=0 (DX12 terms); on DX11
+        // the slot mapping comes through push_descriptors and may be 0
+        // or another value. The on_dispatch handler logs the full UAV
+        // slot map on first MotionVectors hit so we can adjust.
+        {"MOTIONVECTORS",            ShaderGroup::MotionVectors,         -1, 0},
     };
 }
 
@@ -327,6 +332,97 @@ void PublishingService::observe_draw(reshade::api::command_list* cmd_list,
 // ─────────────────────────────────────────────────────────────────────
 // Stats
 // ─────────────────────────────────────────────────────────────────────
+
+void PublishingService::observe_dispatch(reshade::api::command_list* cmd_list,
+                                          ShaderGroup current_group,
+                                          const reshade::api::resource_view* uavs,
+                                          uint32_t uav_count) {
+    if (cmd_list == nullptr || uav_count == 0) return;
+    auto* dev = device_.load(std::memory_order_acquire);
+    if (dev == nullptr) return;
+
+    const auto session = ::shadingway::infra::state_repository().session();
+    if (session.publishing_mode() == PublishingMode::Disabled) return;
+
+    // First-hit diagnostic: when a compute group's dispatch first
+    // fires through here, log the full UAV slot map so we can confirm
+    // which slot carries the meaningful texture. Once the right slot
+    // is wired in the semantic table this is silent.
+    {
+        std::lock_guard lock(mutex_);
+        if (!dispatch_logged_groups_.count(current_group)) {
+            dispatch_logged_groups_.insert(current_group);
+            std::string msg = "publishing: first dispatch for ";
+            msg += group_name(current_group);
+            msg += " — UAV slots:";
+            for (uint32_t i = 0; i < uav_count; ++i) {
+                if (uavs[i].handle == 0) continue;
+                const auto src = dev->get_resource_from_view(uavs[i]);
+                if (src.handle == 0) { msg += " s" + std::to_string(i) + "=<no-res>"; continue; }
+                const auto desc = dev->get_resource_desc(src);
+                msg += " s" + std::to_string(i) + "=" +
+                       std::to_string(desc.texture.width) + "x" +
+                       std::to_string(desc.texture.height);
+            }
+            ::shadingway::logging::info(msg);
+        }
+    }
+
+    for (const auto& e : table_) {
+        if (e.source_group != current_group) continue;
+        if (e.cs_uav_slot < 0) continue;
+        if (static_cast<uint32_t>(e.cs_uav_slot) >= uav_count) continue;
+
+        const auto uav = uavs[e.cs_uav_slot];
+        if (uav.handle == 0) continue;
+        const auto src_res = dev->get_resource_from_view(uav);
+        if (src_res.handle == 0) continue;
+
+        const auto src_desc = dev->get_resource_desc(src_res);
+        if (src_desc.type != reshade::api::resource_type::texture_2d) continue;
+
+        std::lock_guard lock(mutex_);
+        auto& owned = owned_[e.name];
+        if (!ensure_owned_unlocked(owned,
+                                    src_desc.texture.width,
+                                    src_desc.texture.height,
+                                    src_desc.texture.format)) {
+            skipped_shape_mismatch_.fetch_add(1, std::memory_order_relaxed);
+            continue;
+        }
+
+        // Record copy BEFORE the dispatch is recorded — on GPU this
+        // executes before the dispatch overwrites the UAV, so we
+        // capture the PREVIOUS frame's compute output. One frame stale
+        // (~16ms at 60Hz, invisible for visualisation).
+        cmd_list->copy_resource(src_res, owned.texture);
+        ++owned.copy_count;
+        copies_total_.fetch_add(1, std::memory_order_relaxed);
+
+        const uint64_t frame = session.frame_index();
+        const uint64_t hashed_handle = fnv1a_hash_handle(owned.texture.handle);
+        ::shadingway::infra::state_repository().mutate_surface(e.name,
+            [frame, hashed_handle](Surface& s) {
+                s.note_capture(frame);
+                s.set_bound(hashed_handle, frame);
+            });
+
+        if (session.publishing_mode() == PublishingMode::Cooperative) continue;
+
+        if (!owned.bound) {
+            auto* rt = runtime_.load(std::memory_order_acquire);
+            if (rt != nullptr) {
+                rt->update_texture_bindings(e.name.c_str(), owned.srv, owned.srv_srgb);
+                owned.bound = true;
+                bindings_published_.fetch_add(1, std::memory_order_relaxed);
+                ::shadingway::logging::info(
+                    std::string("publishing: bound '") + e.name + "' to ReShade (" +
+                    std::to_string(owned.src_width) + "x" + std::to_string(owned.src_height) +
+                    ", compute UAV)");
+            }
+        }
+    }
+}
 
 bool PublishingService::request_reload_effects() {
     auto* rt = runtime_.load(std::memory_order_acquire);
