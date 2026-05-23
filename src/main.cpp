@@ -13,6 +13,7 @@
 
 #include "pch.h"
 
+#include "api/server.h"
 #include "domain/classification_service.h"
 #include "domain/session.h"
 #include "infra/logging.h"
@@ -69,10 +70,14 @@ void on_addon_load() {
     // Hook the ReShade event surface. The bridge starts background
     // workers as a side effect of registration.
     shadingway::infra::register_reshade_events();
+
+    // Start the HTTP introspection / control server (loopback).
+    shadingway::api::start();
 }
 
 void on_addon_unload() {
     shadingway::logging::info("Shadingway: saving state and unloading");
+    shadingway::api::stop();
     shadingway::infra::unregister_reshade_events();
     shadingway::infra::state_repository().save();
 }
