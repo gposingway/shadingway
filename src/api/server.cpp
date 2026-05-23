@@ -17,6 +17,7 @@
 #include "../infra/dxbc.h"
 #include "../infra/dxbc_rdef.h"
 #include "../infra/logging.h"
+#include "../infra/reshade_bridge.h"
 #include "../infra/rest.h"
 #include "../infra/sha256.h"
 #include "../infra/signature_evaluator.h"
@@ -272,14 +273,19 @@ nlohmann::json to_json(const domain::Session& s) {
     };
 }
 
-nlohmann::json to_json(const domain::Surface& s) {
+// Two-arg form: enriches the Surface aggregate's static identity
+// fields with the live capture/binding state from PublishingService's
+// SurfaceSnapshot. Used by /api/v1/surfaces[/{name}] so we no longer
+// pay a per-draw mutate_surface() under the repository mutex.
+nlohmann::json to_json(const domain::Surface& s,
+                       const domain::PublishingService::SurfaceSnapshot* snap) {
     nlohmann::json doc;
     doc["name"]  = s.name();
     doc["kind"]  = domain::surface_kind_name(s.kind());
-    doc["bound"] = s.publication().bound;
-    doc["capture_count"]      = s.capture().copy_count;
-    doc["last_capture_frame"] = s.capture().last_capture_frame;
-    doc["last_error"]         = s.capture().last_error;
+    doc["bound"]              = snap ? snap->bound              : false;
+    doc["capture_count"]      = snap ? snap->copy_count         : uint64_t{0};
+    doc["last_capture_frame"] = snap ? snap->last_capture_frame : uint64_t{0};
+    doc["last_error"]         = snap ? snap->last_error         : std::string{};
     doc["has_learned_shape"]  = s.learned_shape().has_value();
     if (s.rest_alias().has_value()) {
         doc["rest_alias"] = {
@@ -289,6 +295,13 @@ nlohmann::json to_json(const domain::Surface& s) {
         };
     }
     return doc;
+}
+
+// Single-arg form for compatibility with callsites that don't have a
+// PublishingService snapshot handy (e.g. /api/v1/state's surfaces
+// dump). Returns zeroed live state.
+nlohmann::json to_json(const domain::Surface& s) {
+    return to_json(s, nullptr);
 }
 
 // ─────────────────────────────────────────────────────────────────────
@@ -464,8 +477,12 @@ void register_routes(httplib::Server& svr) {
     // ── Surfaces ──
     svr.Get("/api/v1/surfaces", [](const httplib::Request&, httplib::Response& res) {
         const auto items = infra::state_repository().list_surfaces();
+        const auto snaps = domain::publishing_service().surface_snapshots();
         nlohmann::json arr = nlohmann::json::array();
-        for (const auto& s : items) arr.push_back(to_json(s));
+        for (const auto& s : items) {
+            const auto it = snaps.find(s.name());
+            arr.push_back(to_json(s, it != snaps.end() ? &it->second : nullptr));
+        }
         send_json(res, {{"count", arr.size()}, {"items", arr}});
     });
 
@@ -474,7 +491,9 @@ void register_routes(httplib::Server& svr) {
         const auto name = req.matches[1].str();
         const auto s = infra::state_repository().find_surface(name);
         if (!s.has_value()) { send_error(res, 404, "no surface with that name"); return; }
-        send_json(res, to_json(*s));
+        const auto snaps = domain::publishing_service().surface_snapshots();
+        const auto it = snaps.find(name);
+        send_json(res, to_json(*s, it != snaps.end() ? &it->second : nullptr));
     });
 
     // Release all owned textures + unbind every published SRV from
@@ -874,14 +893,18 @@ void register_routes(httplib::Server& svr) {
         // copies. Replaces the v0.30.6 list_shaders() walk that was
         // O(N) shaders' worth of allocations on every diagnostic poll.
         const auto agg = infra::state_repository().aggregate_classifications();
+        // bound_count moves to the bridge's per-pipeline `bound` flag
+        // because we stopped maintaining Shader::bind_count on the hot
+        // path (v0.30.16). Two-source merge keeps the diagnostic.
+        const auto bound_by_group = infra::aggregate_bound_pipelines_by_group();
         constexpr std::size_t kGroupCount = static_cast<std::size_t>(domain::ShaderGroup::Count);
         nlohmann::json by_group = nlohmann::json::array();
         for (std::size_t i = 0; i < kGroupCount; ++i) {
-            if (agg.total_per_group[i] == 0) continue;
+            if (agg.total_per_group[i] == 0 && bound_by_group[i] == 0) continue;
             by_group.push_back({
                 {"group",         domain::group_name(static_cast<domain::ShaderGroup>(i))},
                 {"shader_count",  agg.total_per_group[i]},
-                {"bound_count",   agg.bound_per_group[i]},
+                {"bound_count",   bound_by_group[i]},
             });
         }
 

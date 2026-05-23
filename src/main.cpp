@@ -105,6 +105,9 @@ void apply_publishing_mode() {
         shadingway::domain::publishing_mode_name(chosen) + " (" + reason + ")");
     shadingway::infra::state_repository().mutate_session(
         [chosen](shadingway::domain::Session& s) { s.set_publishing_mode(chosen); });
+    // Mirror to the publishing service's atomic so hot-path observers
+    // don't need a Session copy under the repo mutex per draw.
+    shadingway::domain::publishing_service().set_publishing_mode(chosen);
 }
 
 void apply_debug_logging() {

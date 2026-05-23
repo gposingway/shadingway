@@ -5,6 +5,7 @@
 #include "publishing_service.h"
 
 #include "../infra/logging.h"
+#include "../infra/reshade_bridge.h"
 #include "../infra/state_repository.h"
 #include "session.h"
 
@@ -243,8 +244,8 @@ void PublishingService::observe_draw(reshade::api::command_list* cmd_list,
     auto* dev = device_.load(std::memory_order_acquire);
     if (dev == nullptr) return;
 
-    const auto session = ::shadingway::infra::state_repository().session();
-    if (session.publishing_mode() == PublishingMode::Disabled) return;
+    const auto mode = publishing_mode_mirror_.load(std::memory_order_acquire);
+    if (mode == PublishingMode::Disabled) return;
 
     // Locate entries whose group matches and rt_index is in range.
     for (const auto& e : table_) {
@@ -293,19 +294,13 @@ void PublishingService::observe_draw(reshade::api::command_list* cmd_list,
         // Copy the source RT into our owned texture.
         cmd_list->copy_resource(src_res, owned.texture);
         ++owned.copy_count;
+        owned.last_capture_frame = ::shadingway::infra::current_frame();
         copies_total_.fetch_add(1, std::memory_order_relaxed);
-
-        // Update the Surface aggregate's capture/publication state.
-        const uint64_t frame = session.frame_index();
-        const uint64_t hashed_handle = fnv1a_hash_handle(owned.texture.handle);
-        ::shadingway::infra::state_repository().mutate_surface(e.name,
-            [frame, hashed_handle](Surface& s) {
-                s.note_capture(frame);
-                s.set_bound(hashed_handle, frame);
-            });
+        // Surface aggregate state is no longer mutated per-draw (v0.30.16);
+        // API/overlay merge OwnedTexture state via surface_snapshots().
 
         // Publishing gate: skip the bind call when REST owns the surface.
-        if (session.publishing_mode() == PublishingMode::Cooperative) continue;
+        if (mode == PublishingMode::Cooperative) continue;
 
         // First-bind: tell ReShade about our SRV under the semantic name.
         if (!owned.bound) {
@@ -341,8 +336,8 @@ void PublishingService::observe_dispatch(reshade::api::command_list* cmd_list,
     auto* dev = device_.load(std::memory_order_acquire);
     if (dev == nullptr) return;
 
-    const auto session = ::shadingway::infra::state_repository().session();
-    if (session.publishing_mode() == PublishingMode::Disabled) return;
+    const auto mode = publishing_mode_mirror_.load(std::memory_order_acquire);
+    if (mode == PublishingMode::Disabled) return;
 
     // First-hit diagnostic: when a compute group's dispatch first
     // fires through here, log the full UAV slot map so we can confirm
@@ -397,17 +392,10 @@ void PublishingService::observe_dispatch(reshade::api::command_list* cmd_list,
         // (~16ms at 60Hz, invisible for visualisation).
         cmd_list->copy_resource(src_res, owned.texture);
         ++owned.copy_count;
+        owned.last_capture_frame = ::shadingway::infra::current_frame();
         copies_total_.fetch_add(1, std::memory_order_relaxed);
 
-        const uint64_t frame = session.frame_index();
-        const uint64_t hashed_handle = fnv1a_hash_handle(owned.texture.handle);
-        ::shadingway::infra::state_repository().mutate_surface(e.name,
-            [frame, hashed_handle](Surface& s) {
-                s.note_capture(frame);
-                s.set_bound(hashed_handle, frame);
-            });
-
-        if (session.publishing_mode() == PublishingMode::Cooperative) continue;
+        if (mode == PublishingMode::Cooperative) continue;
 
         if (!owned.bound) {
             auto* rt = runtime_.load(std::memory_order_acquire);
@@ -422,6 +410,10 @@ void PublishingService::observe_dispatch(reshade::api::command_list* cmd_list,
             }
         }
     }
+}
+
+void PublishingService::set_publishing_mode(PublishingMode mode) {
+    publishing_mode_mirror_.store(mode, std::memory_order_release);
 }
 
 bool PublishingService::request_reload_effects() {
@@ -461,6 +453,25 @@ PublishingService::Stats PublishingService::stats() const {
     s.backbuffer_height        = backbuffer_height_.load(std::memory_order_acquire);
     s.runtime_attached         = runtime_.load(std::memory_order_acquire) != nullptr;
     return s;
+}
+
+std::unordered_map<std::string, PublishingService::SurfaceSnapshot>
+PublishingService::surface_snapshots() const {
+    std::unordered_map<std::string, SurfaceSnapshot> out;
+    std::lock_guard lock(mutex_);
+    out.reserve(owned_.size());
+    for (const auto& [name, owned] : owned_) {
+        SurfaceSnapshot s;
+        s.bound               = owned.bound;
+        s.copy_count          = owned.copy_count;
+        s.last_capture_frame  = owned.last_capture_frame;
+        s.reshade_resource_id = owned.texture.handle == 0
+            ? 0
+            : fnv1a_hash_handle(owned.texture.handle);
+        s.last_error          = owned.last_error;
+        out.emplace(name, std::move(s));
+    }
+    return out;
 }
 
 PublishingService& publishing_service() {

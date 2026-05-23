@@ -39,45 +39,121 @@ std::atomic<bool> g_addon_enabled{true};
 void set_addon_enabled(bool on) { g_addon_enabled.store(on, std::memory_order_release); }
 bool addon_enabled()            { return g_addon_enabled.load(std::memory_order_acquire); }
 
-namespace {
-
 // ─────────────────────────────────────────────────────────────────────
-// pipeline_handle → ShaderId lookup
+// pipeline_handle → classification cache (hot-path fast lookup)
 // ─────────────────────────────────────────────────────────────────────
 //
-// init_pipeline registers it; on_bind_pipeline / on_draw consult it
-// to resolve "what shader is currently bound?" → "what's its
-// classification?". The map is small (per pipeline) and only
-// mutated at pipeline creation, so a single shared_mutex is fine.
+// Replaces the v0.30.0 design where every draw resolved its bound
+// pipeline through TWO hashmap lookups (pipeline_handle → ShaderId,
+// then state_repository().find_shader_by_sha → Shader COPY). The
+// Shader copy was kilobytes per call at thousands of draws per
+// frame — the biggest single allocator cost in the addon.
+//
+// The new design stores classification state directly per-pipeline:
+// the worker thread pushes group changes here after classifying;
+// on_draw reads through a single shared_lock + hashmap lookup, no
+// repository round-trip. Entries are heap-allocated through
+// unique_ptr so atomic members stay at a stable address across
+// unordered_map rehashes.
+//
+// We also keep a reverse `sha_hex → pipeline_handle` multimap so
+// when the worker classifies a shader it can update every pipeline
+// that uses it (FFXIV creates 1-2 pipelines per shader bytecode).
 
-std::shared_mutex                                       g_pipeline_id_mutex;
-std::unordered_map<uint64_t, domain::ShaderId>          g_pipeline_to_id;
+struct PipelineEntry {
+    domain::ShaderId       id;
+    std::atomic<uint8_t>   group{0};   // ShaderGroup encoded as uint8_t
+    std::atomic<bool>      bound{false};
+};
 
-void register_pipeline_id(uint64_t pipeline_handle, const domain::ShaderId& id) {
-    std::unique_lock lock(g_pipeline_id_mutex);
-    g_pipeline_to_id[pipeline_handle] = id;
+std::shared_mutex                                              g_pipeline_mutex;
+std::unordered_map<uint64_t, std::unique_ptr<PipelineEntry>>   g_pipelines;
+std::unordered_multimap<std::string, uint64_t>                 g_sha_to_pipelines;
+
+std::string sha_hex_key(const ::shadingway::pipeline::Sha256Digest& sha) {
+    return ::shadingway::pipeline::to_hex(sha);
+}
+
+void register_pipeline(uint64_t handle, const domain::ShaderId& id) {
+    std::unique_lock lock(g_pipeline_mutex);
+    auto entry = std::make_unique<PipelineEntry>();
+    entry->id = id;
+    auto it = g_pipelines.find(handle);
+    if (it != g_pipelines.end()) {
+        // Pipeline handle reused (rare). Drop the old reverse entry.
+        const auto old_key = sha_hex_key(it->second->id.sha256);
+        auto range = g_sha_to_pipelines.equal_range(old_key);
+        for (auto rit = range.first; rit != range.second; ) {
+            if (rit->second == handle) rit = g_sha_to_pipelines.erase(rit);
+            else ++rit;
+        }
+    }
+    g_sha_to_pipelines.emplace(sha_hex_key(id.sha256), handle);
+    g_pipelines[handle] = std::move(entry);
 }
 
 std::optional<domain::ShaderId> lookup_pipeline_id(uint64_t pipeline_handle) {
-    std::shared_lock lock(g_pipeline_id_mutex);
-    auto it = g_pipeline_to_id.find(pipeline_handle);
-    if (it == g_pipeline_to_id.end()) return std::nullopt;
-    return it->second;
+    std::shared_lock lock(g_pipeline_mutex);
+    auto it = g_pipelines.find(pipeline_handle);
+    if (it == g_pipelines.end()) return std::nullopt;
+    return it->second->id;
 }
 
-// Resolve a pipeline_handle through to its classification group. Two
-// hash-map lookups (pipeline_handle → ShaderId, ShaderId.sha → Shader).
-// Acceptable for per-draw frequency at our shader counts. Returns
-// ShaderGroup::None if either lookup misses.
-domain::ShaderGroup pipeline_group(uint64_t pipeline_handle) {
-    const auto id = lookup_pipeline_id(pipeline_handle);
-    if (!id.has_value()) return domain::ShaderGroup::None;
-    const auto shader = state_repository().find_shader_by_sha(id->sha256);
-    if (!shader.has_value()) return domain::ShaderGroup::None;
-    return shader->classification().group;
+// Hot-path resolver. Single shared_lock; returns the cached group
+// AND sets the bound flag in one pass. Cost per draw: shared_lock
+// acquire + one hashmap probe + one atomic load + one atomic store.
+// No Shader copy, no Session copy.
+domain::ShaderGroup pipeline_group_and_note(uint64_t pipeline_handle) {
+    std::shared_lock lock(g_pipeline_mutex);
+    auto it = g_pipelines.find(pipeline_handle);
+    if (it == g_pipelines.end()) return domain::ShaderGroup::None;
+    // Idempotent — already-true store is a no-op cache line trip.
+    it->second->bound.store(true, std::memory_order_release);
+    return static_cast<domain::ShaderGroup>(
+        it->second->group.load(std::memory_order_acquire));
 }
 
-} // namespace
+// Worker calls this once after classifying a shader: propagate the
+// new group to every pipeline that maps to this ShaderId.
+void publish_pipeline_classification(const domain::ShaderId& id,
+                                      domain::ShaderGroup group) {
+    std::shared_lock lock(g_pipeline_mutex);
+    auto range = g_sha_to_pipelines.equal_range(sha_hex_key(id.sha256));
+    const auto g_val = static_cast<uint8_t>(group);
+    for (auto it = range.first; it != range.second; ++it) {
+        auto pit = g_pipelines.find(it->second);
+        if (pit != g_pipelines.end())
+            pit->second->group.store(g_val, std::memory_order_release);
+    }
+}
+
+// Per-group breakdown of pipelines marked bound — used by
+// /api/v1/diagnostics' by_group block to keep the bound_count signal
+// after we stopped maintaining Shader::bind_count on the hot path.
+std::array<std::size_t, static_cast<std::size_t>(domain::ShaderGroup::Count)>
+aggregate_bound_pipelines_by_group() {
+    std::array<std::size_t, static_cast<std::size_t>(domain::ShaderGroup::Count)> out{};
+    std::shared_lock lock(g_pipeline_mutex);
+    for (const auto& [_, entry] : g_pipelines) {
+        if (!entry->bound.load(std::memory_order_acquire)) continue;
+        const auto g = entry->group.load(std::memory_order_acquire);
+        if (g < out.size()) ++out[g];
+    }
+    return out;
+}
+
+// ─────────────────────────────────────────────────────────────────────
+// Per-frame counter (atomic mirror of Session.frame_index)
+// ─────────────────────────────────────────────────────────────────────
+//
+// Read on every classified draw / dispatch (publishing path) where
+// previously we copied the whole Session struct under the repo mutex
+// just to grab the frame index. Set in on_reshade_present after the
+// session counter increments.
+
+std::atomic<uint64_t> g_current_frame{0};
+
+uint64_t current_frame() { return g_current_frame.load(std::memory_order_acquire); }
 
 // ─────────────────────────────────────────────────────────────────────
 // Per-cmd_list state
@@ -179,6 +255,10 @@ void worker_loop() {
             // features, not bytes).
         });
 
+        // Push the group out to the per-pipeline cache so observe_draw
+        // sees the classification without a repository round-trip.
+        publish_pipeline_classification(job.id, classification.group);
+
         // Light rate-limit: yield between items so we don't burn through
         // every freshly-captured shader in a single tight loop. ~1ms is
         // enough to keep the render thread breathing room.
@@ -224,10 +304,12 @@ void on_init_pipeline(reshade::api::device* /*dev*/,
         id.is_compute = is_compute;
         id.sha256     = ::shadingway::pipeline::sha256(bytes, sd->code_size);
 
-        // Register the pipeline_handle → ShaderId mapping now, so
+        // Register the pipeline_handle → PipelineEntry mapping now, so
         // bind_pipeline / draw events can resolve the active shader
         // even before the background worker has finished classifying.
-        register_pipeline_id(pipeline_handle.handle, id);
+        // Group is set lazily by publish_pipeline_classification once
+        // the worker completes (initially defaults to None/0).
+        register_pipeline(pipeline_handle.handle, id);
 
         AnalysisJob job;
         job.id = id;
@@ -326,27 +408,22 @@ bool on_draw(reshade::api::command_list* cmd_list,
     auto* state = state_for(cmd_list);
     if (state == nullptr || state->active_ps_handle == 0) return false;
 
-    // Note the bind. Cheap — direct repository call. (At extreme draw
-    // counts this becomes the hot path; can be deferred to a per-frame
-    // batched update if measured.)
-    const auto id = lookup_pipeline_id(state->active_ps_handle);
-    if (id.has_value()) {
-        const uint64_t frame =
-            ::shadingway::infra::state_repository().session().frame_index();
-        ::shadingway::infra::state_repository().create_or_update_shader(*id,
-            [frame](domain::Shader& s) { s.note_bind(frame); });
-    }
+    // Single fast lookup: returns the classification group AND sets
+    // the bound flag in the pipeline cache. Replaces the v0.30.14
+    // double-lookup + Shader copy + Session copy + mutate_shader.
+    const auto group = pipeline_group_and_note(state->active_ps_handle);
+    if (group == domain::ShaderGroup::None) return false;
 
-    // Classification lookup + publishing observation.
-    const auto group = pipeline_group(state->active_ps_handle);
-    if (group != domain::ShaderGroup::None) {
-        ::shadingway::infra::state_repository().mutate_session(
-            [](domain::Session& s) { s.note_draw(); });
-        ::shadingway::domain::publishing_service().observe_draw(
-            cmd_list, group,
-            state->render_targets.data(),
-            state->render_target_count);
-    }
+    // Draw counter still goes through the repo (unique_lock + bump).
+    // Could be batched per-frame via an atomic; deferred until a
+    // measurement says it matters.
+    ::shadingway::infra::state_repository().mutate_session(
+        [](domain::Session& s) { s.note_draw(); });
+
+    ::shadingway::domain::publishing_service().observe_draw(
+        cmd_list, group,
+        state->render_targets.data(),
+        state->render_target_count);
     return false; // do not suppress the draw
 }
 
@@ -363,25 +440,16 @@ bool on_dispatch(reshade::api::command_list* cmd_list,
     auto* state = state_for(cmd_list);
     if (state == nullptr || state->active_cs_handle == 0) return false;
 
-    const auto id = lookup_pipeline_id(state->active_cs_handle);
-    if (id.has_value()) {
-        const uint64_t frame =
-            ::shadingway::infra::state_repository().session().frame_index();
-        ::shadingway::infra::state_repository().create_or_update_shader(*id,
-            [frame](domain::Shader& s) { s.note_bind(frame); });
-    }
+    const auto group = pipeline_group_and_note(state->active_cs_handle);
 
-    const auto group = pipeline_group(state->active_cs_handle);
+    ::shadingway::infra::state_repository().mutate_session(
+        [](domain::Session& s) { s.note_dispatch(); });
+
     if (group != domain::ShaderGroup::None) {
-        ::shadingway::infra::state_repository().mutate_session(
-            [](domain::Session& s) { s.note_dispatch(); });
         ::shadingway::domain::publishing_service().observe_dispatch(
             cmd_list, group,
             state->cs_uavs.data(),
             state->cs_uav_max_slot);
-    } else {
-        ::shadingway::infra::state_repository().mutate_session(
-            [](domain::Session& s) { s.note_dispatch(); });
     }
     return false;
 }
@@ -391,12 +459,15 @@ bool on_dispatch(reshade::api::command_list* cmd_list,
 // resolution gate.
 void on_reshade_present(reshade::api::effect_runtime* /*runtime*/) {
     if (!g_addon_enabled.load(std::memory_order_acquire)) return;
-    state_repository().mutate_session([](domain::Session& s) {
+    uint64_t frame_after = 0;
+    state_repository().mutate_session([&frame_after](domain::Session& s) {
         s.note_present();
+        frame_after = s.frame_index();
         // Bootstrapping → Discovering on first present.
         if (s.activity() == domain::Activity::Bootstrapping)
             s.promote_to_discovering();
     });
+    g_current_frame.store(frame_after, std::memory_order_release);
     ::shadingway::domain::publishing_service().refresh_backbuffer_size();
 }
 

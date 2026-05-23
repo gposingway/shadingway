@@ -26,6 +26,7 @@
 
 #pragma once
 
+#include "session.h"
 #include "shader.h"
 #include "surface.h"
 
@@ -85,6 +86,13 @@ public:
     // (single virtual call). Called once per present from reshade_bridge.
     void refresh_backbuffer_size();
 
+    // Set the cached publishing-mode mirror. Called from
+    // composition::apply_publishing_mode whenever the session-level
+    // publishing mode changes. observe_draw/observe_dispatch read this
+    // atomic on every classified event instead of copying the Session
+    // struct under the repository mutex.
+    void set_publishing_mode(PublishingMode mode);
+
     // Release every owned texture and unbind all SRVs from ReShade.
     // Next valid observe_draw re-allocates and re-publishes. Used by
     // /api/v1/publishing/reset to recover from a stale surface state.
@@ -110,6 +118,22 @@ public:
         bool        runtime_attached         = false;
     };
     Stats stats() const;
+
+    // Per-surface live state snapshot. Walks owned_ under the lock
+    // and copies just the counters + binding info — the data that
+    // used to be maintained on the Surface aggregate via per-draw
+    // mutate_surface(). Called by the API/overlay at their refresh
+    // rate (not per draw) to merge with the Surface aggregate's
+    // immutable identity fields (name, texture_source). Replaces
+    // the per-classified-draw repo-mutex acquisition from v0.30.14.
+    struct SurfaceSnapshot {
+        bool        bound                = false;
+        uint64_t    copy_count           = 0;
+        uint64_t    last_capture_frame   = 0;
+        uint64_t    reshade_resource_id  = 0;  // hashed handle
+        std::string last_error;
+    };
+    std::unordered_map<std::string, SurfaceSnapshot> surface_snapshots() const;
 
 private:
     // The semantic table: one entry per published Surface.
@@ -137,6 +161,7 @@ private:
         reshade::api::format        src_format  = reshade::api::format::unknown;
         bool                        bound       = false; // update_texture_bindings called
         uint64_t                    copy_count  = 0;
+        uint64_t                    last_capture_frame = 0;
         std::string                 last_error;
     };
 
@@ -168,6 +193,14 @@ private:
     std::atomic<uint32_t>                           backbuffer_height_ {0};
     std::atomic<uint64_t>                           skipped_size_mismatch_  {0};
     std::atomic<uint64_t>                           skipped_shape_mismatch_ {0};
+
+    // Atomic mirror of Session.publishing_mode. Set from composition::
+    // apply_publishing_mode whenever the session-level mode changes.
+    // observe_draw/observe_dispatch consult this on every classified
+    // event to skip work in Disabled mode and gate update_texture_
+    // bindings in Cooperative mode — replaces the per-draw Session
+    // copy under the repository mutex.
+    std::atomic<PublishingMode>                     publishing_mode_mirror_{PublishingMode::Disabled};
 
     // Per-group first-dispatch diagnostic log gate. Once a compute
     // group has been seen at observe_dispatch, we log its full UAV

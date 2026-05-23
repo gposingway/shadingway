@@ -64,6 +64,8 @@ struct OverlayCache {
     domain::Configuration                  config;
     domain::PublishingService::Stats       publishing{};
     std::vector<domain::Surface>           surfaces;
+    std::unordered_map<std::string, domain::PublishingService::SurfaceSnapshot>
+                                           surface_snaps;
     std::size_t                            library_size       = 0;
     std::size_t                            persisted_sig_count = 0;
 };
@@ -80,6 +82,7 @@ void refresh_cache(bool force = false) {
     g_cache.config         = repo.configuration();
     g_cache.publishing     = domain::publishing_service().stats();
     g_cache.surfaces       = repo.list_surfaces();          // ~6 entries
+    g_cache.surface_snaps  = domain::publishing_service().surface_snapshots();
 
     const auto& cs = domain::classification_service();
     g_cache.library_size        = cs.signature_library().size();
@@ -229,18 +232,17 @@ void show_buffers_section() {
     if (!ImGui::CollapsingHeader("Buffers", ImGuiTreeNodeFlags_DefaultOpen))
         return;
 
-    // Build a quick lookup by name; the surfaces snapshot is unordered.
-    auto find_surface = [](const std::string& name) -> const domain::Surface* {
-        for (const auto& s : g_cache.surfaces)
-            if (s.name() == name) return &s;
-        return nullptr;
-    };
-
+    // Live capture/binding state now comes from PublishingService's
+    // SurfaceSnapshot map (the Surface aggregate's CaptureState +
+    // PublicationState fields are no longer mutated per draw as of
+    // v0.30.16). The Surface aggregate still owns identity (name,
+    // kind, texture_source); we only look it up via snapshot here.
     for (const auto& row : kBufferRows) {
-        const auto* surf = find_surface(row.name);
-        const bool bound       = surf && surf->publication().bound;
-        const bool captured    = surf && surf->capture().copy_count > 0;
-        const std::uint64_t copies = surf ? surf->capture().copy_count : 0;
+        const auto it = g_cache.surface_snaps.find(row.name);
+        const bool surf_registered = it != g_cache.surface_snaps.end();
+        const bool bound    = surf_registered && it->second.bound;
+        const std::uint64_t copies = surf_registered ? it->second.copy_count : 0;
+        const bool captured = copies > 0;
 
         const ImVec4& dot = bound    ? kGreen
                           : captured ? kAmber
@@ -254,7 +256,7 @@ void show_buffers_section() {
         if (copies > 0) {
             ImGui::Text("%llu captures", static_cast<unsigned long long>(copies));
         } else {
-            ImGui::TextColored(kDim, "%s", surf ? "awaiting hit" : "n/a");
+            ImGui::TextColored(kDim, "%s", surf_registered ? "awaiting hit" : "n/a");
         }
         ImGui::PopID();
     }

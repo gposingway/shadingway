@@ -14,9 +14,36 @@
 
 #pragma once
 
+#include "../domain/shader.h"
+
 #include <reshade.hpp>
 
+#include <array>
+#include <cstddef>
+
 namespace shadingway::infra {
+
+// Push the classification result for the given ShaderId out to every
+// pipeline that maps to it. Called from the background analysis
+// worker after classify(); makes the cached group visible to the
+// hot-path observe_draw on the next bind. No-op if the ShaderId
+// hasn't been registered yet (rare race; next on_init_pipeline
+// resolves it).
+void publish_pipeline_classification(const domain::ShaderId& id,
+                                      domain::ShaderGroup group);
+
+// Per-group breakdown of pipelines whose `bound` flag is set. Used
+// by /api/v1/diagnostics now that we no longer maintain
+// Shader::bind_count on the hot path.
+std::array<std::size_t, static_cast<std::size_t>(domain::ShaderGroup::Count)>
+aggregate_bound_pipelines_by_group();
+
+// Atomic mirror of Session.frame_index updated every present. Read
+// by hot-path publishing observers to avoid copying the Session
+// struct under the repository mutex per draw. Returns 0 until the
+// first present completes.
+uint64_t current_frame();
+
 
 // Register all ReShade event handlers. Call from the composition root
 // after the aggregates and services are wired up.
