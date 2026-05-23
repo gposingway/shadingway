@@ -529,33 +529,85 @@ void register_routes(httplib::Server& svr) {
         });
     });
 
-    // Observation ring — every UI-classified draw the bridge dispatches
-    // to UiBypassService is captured here with the shader SHA, the
-    // bound RT 0 dimensions/format, and the decision the service made.
-    // Optional ?limit=N (default 64, max 256, ring capacity).
+    // Per-frame UI-bypass observation digest. One entry per frame
+    // that saw at least one UI-classified draw; captures the first
+    // draw's identity (sha, pipeline_handle, rt dims/format,
+    // decision) plus per-decision tallies for the whole frame.
     //
-    // Read most-recent-first. Use this to debug "effects disappear in
-    // some scenes": correlate `decision` and `rt_*` for UI draws
-    // around the moment effects vanished.
+    // Query params (all optional, AND-ed):
+    //   ?limit=N             default 64, capped at ring capacity (1024)
+    //   ?since_frame=N       frames > N
+    //   ?until_frame=N       frames < N
+    //   ?first_decision=a,b  comma-separated decision names;
+    //                        only frames whose FIRST draw matched
+    //   ?format=N            only frames whose first RT format
+    //                        equals this DXGI format value
+    //
+    // Decision names: fired | skipped_wrong_target |
+    // skipped_already_fired | skipped_no_target | skipped_disabled
+    //
+    // Examples:
+    //   ?first_decision=fired                    when did we fire?
+    //   ?first_decision=skipped_wrong_target     when did we reject?
+    //   ?format=87&first_decision=fired          BGRA8 (canonical) fires
+    //   ?format=28&first_decision=fired          RGBA8 (intermediate) fires
+    //   ?since_frame=11000&limit=5               most recent 5 frames after N
     svr.Get("/api/v1/ui-bypass/observations",
             [](const httplib::Request& req, httplib::Response& res) {
-        std::size_t limit = 64;
-        if (req.has_param("limit")) {
-            try { limit = std::stoul(req.get_param_value("limit")); } catch (...) {}
-        }
-        if (limit > 256) limit = 256;
+        domain::UiBypassService::DigestQuery q;
 
-        const auto obs = domain::ui_bypass_service().recent_observations(limit);
+        if (req.has_param("limit")) {
+            try { q.limit = std::stoul(req.get_param_value("limit")); } catch (...) {}
+        }
+        if (q.limit == 0)    q.limit = 64;
+        if (q.limit > 1024)  q.limit = 1024;
+
+        if (req.has_param("since_frame")) {
+            try { q.since_frame = std::stoull(req.get_param_value("since_frame")); } catch (...) {}
+        }
+        if (req.has_param("until_frame")) {
+            try { q.until_frame = std::stoull(req.get_param_value("until_frame")); } catch (...) {}
+        }
+        if (req.has_param("format")) {
+            try { q.format_filter = static_cast<uint32_t>(
+                std::stoul(req.get_param_value("format"))); } catch (...) {}
+        }
+        if (req.has_param("first_decision")) {
+            using D = domain::UiBypassService::Decision;
+            const auto csv = req.get_param_value("first_decision");
+            std::size_t start = 0;
+            while (start <= csv.size()) {
+                auto end = csv.find(',', start);
+                if (end == std::string::npos) end = csv.size();
+                const auto tok = csv.substr(start, end - start);
+                if      (tok == "fired")                 q.first_decision_in.push_back(D::Fired);
+                else if (tok == "skipped_wrong_target")  q.first_decision_in.push_back(D::SkippedWrongTarget);
+                else if (tok == "skipped_already_fired") q.first_decision_in.push_back(D::SkippedAlreadyFired);
+                else if (tok == "skipped_no_target")     q.first_decision_in.push_back(D::SkippedNoTarget);
+                else if (tok == "skipped_disabled")      q.first_decision_in.push_back(D::SkippedDisabled);
+                if (end == csv.size()) break;
+                start = end + 1;
+            }
+        }
+
+        const auto digests = domain::ui_bypass_service().query_digests(q);
+
         nlohmann::json arr = nlohmann::json::array();
-        for (const auto& o : obs) {
+        for (const auto& d : digests) {
             arr.push_back({
-                {"frame",           o.frame},
-                {"pipeline_handle", o.pipeline_handle},
-                {"sha256",          ::shadingway::pipeline::to_hex(o.sha)},
-                {"rt_width",        o.rt_width},
-                {"rt_height",       o.rt_height},
-                {"rt_format",       o.rt_format},
-                {"decision",        domain::UiBypassService::decision_name(o.decision)},
+                {"frame",                  d.frame},
+                {"first_pipeline_handle",  d.first_pipeline_handle},
+                {"first_sha256",           ::shadingway::pipeline::to_hex(d.first_sha)},
+                {"first_rt_width",         d.first_rt_width},
+                {"first_rt_height",        d.first_rt_height},
+                {"first_rt_format",        d.first_rt_format},
+                {"first_decision",         domain::UiBypassService::decision_name(d.first_decision)},
+                {"total",                  d.total},
+                {"fired",                  d.fired},
+                {"wrong_target",           d.wrong_target},
+                {"already_fired",          d.already_fired},
+                {"no_target",              d.no_target},
+                {"disabled",               d.disabled},
             });
         }
         send_json(res, {
@@ -1111,7 +1163,7 @@ void register_routes(httplib::Server& svr) {
                 "POST   /api/v1/publishing/reset",
                 "GET    /api/v1/publishing",
                 "GET    /api/v1/ui-bypass    (toggle via PUT /api/v1/config ui_bypass_enabled)",
-                "GET    /api/v1/ui-bypass/observations[?limit=64]  (debug ring: last N UI-group draws + decisions)",
+                "GET    /api/v1/ui-bypass/observations[?limit=&since_frame=&until_frame=&first_decision=&format=]  (per-frame digest, filterable)",
                 "GET    /api/v1/control",
                 "POST   /api/v1/control/enable",
                 "POST   /api/v1/control/disable",

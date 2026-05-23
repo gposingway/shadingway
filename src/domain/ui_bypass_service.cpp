@@ -7,6 +7,8 @@
 #include "../infra/logging.h"
 #include "publishing_service.h"
 
+#include <algorithm>
+
 namespace shadingway::domain {
 
 const char* UiBypassService::decision_name(Decision d) {
@@ -28,22 +30,19 @@ void UiBypassService::on_init_runtime(reshade::api::effect_runtime* rt) {
 void UiBypassService::on_destroy_runtime(reshade::api::effect_runtime* /*rt*/) {
     runtime_.store(nullptr, std::memory_order_release);
     last_trigger_frame_.store(0, std::memory_order_release);
+    std::lock_guard lock(ring_mutex_);
+    working_digest_       = FrameDigest{};
+    working_digest_valid_ = false;
     ::shadingway::logging::info("ui_bypass: runtime released");
 }
 
-void UiBypassService::push_observation(const Observation& obs) {
-    // SkippedAlreadyFired is noise — every UI draw AFTER the first
-    // each frame gets it. With ~256 UI-classified draws per frame in
-    // FFXIV the ring would fill up inside a single frame and we'd
-    // never see cross-frame patterns. The interesting decisions are:
-    // Fired (what target did we latch to?), SkippedWrongTarget
-    // (which offscreen UIs are we rejecting?), SkippedNoTarget /
-    // SkippedDisabled (edge cases).
-    if (obs.decision == Decision::SkippedAlreadyFired) return;
-    std::lock_guard lock(ring_mutex_);
-    ring_[ring_head_] = obs;
+void UiBypassService::flush_digest_unlocked() {
+    if (!working_digest_valid_) return;
+    ring_[ring_head_] = working_digest_;
     ring_head_ = (ring_head_ + 1) % kRingCapacity;
     if (ring_count_ < kRingCapacity) ++ring_count_;
+    working_digest_       = FrameDigest{};
+    working_digest_valid_ = false;
 }
 
 void UiBypassService::trigger_pre_draw(reshade::api::command_list* cmd_list,
@@ -53,95 +52,95 @@ void UiBypassService::trigger_pre_draw(reshade::api::command_list* cmd_list,
                                        const reshade::api::resource_view* render_targets,
                                        uint32_t render_target_count,
                                        uint64_t current_frame) {
-    // We're called only for ShaderGroup::UI draws from reshade_bridge;
-    // the group check has already happened there. Keep it as an
-    // assertion-equivalent for safety.
     if (group != ShaderGroup::UI) return;
 
-    // Observation entry — we'll fill in decision below and push at end.
-    Observation obs;
-    obs.frame           = current_frame;
-    obs.pipeline_handle = ps_handle;
-    obs.sha             = sha;
+    // Pre-compute decision + target geometry. We'll merge into the
+    // per-frame digest at the end.
+    Decision decision  = Decision::SkippedDisabled;
+    uint32_t rt_w      = 0;
+    uint32_t rt_h      = 0;
+    uint32_t rt_format = 0;
 
-    // Quick out: service or runtime not ready.
     auto* rt = runtime_.load(std::memory_order_acquire);
-    if (!enabled_.load(std::memory_order_acquire) || rt == nullptr ||
-        cmd_list == nullptr) {
-        obs.decision = Decision::SkippedDisabled;
-        push_observation(obs);
-        return;
-    }
-    if (render_target_count == 0 || render_targets[0].handle == 0) {
-        obs.decision = Decision::SkippedNoTarget;
-        push_observation(obs);
-        return;
-    }
+    const bool service_ready = enabled_.load(std::memory_order_acquire) &&
+                               rt != nullptr && cmd_list != nullptr;
 
-    const auto target = render_targets[0];
+    do {
+        if (!service_ready) { decision = Decision::SkippedDisabled; break; }
+        if (render_target_count == 0 || render_targets[0].handle == 0) {
+            decision = Decision::SkippedNoTarget; break;
+        }
 
-    // Resolve target dimensions via the cmd_list's device.
-    auto* dev = cmd_list->get_device();
-    if (dev == nullptr) {
-        obs.decision = Decision::SkippedNoTarget;
-        push_observation(obs);
-        return;
-    }
-    const auto src_res = dev->get_resource_from_view(target);
-    if (src_res.handle == 0) {
-        obs.decision = Decision::SkippedNoTarget;
-        push_observation(obs);
-        return;
-    }
-    const auto src_desc = dev->get_resource_desc(src_res);
-    if (src_desc.type != reshade::api::resource_type::texture_2d) {
-        obs.decision = Decision::SkippedNoTarget;
-        push_observation(obs);
-        return;
-    }
-    obs.rt_width  = src_desc.texture.width;
-    obs.rt_height = src_desc.texture.height;
-    obs.rt_format = static_cast<uint32_t>(src_desc.texture.format);
+        const auto target = render_targets[0];
+        auto* dev = cmd_list->get_device();
+        if (dev == nullptr) { decision = Decision::SkippedNoTarget; break; }
+        const auto src_res = dev->get_resource_from_view(target);
+        if (src_res.handle == 0) { decision = Decision::SkippedNoTarget; break; }
+        const auto src_desc = dev->get_resource_desc(src_res);
+        if (src_desc.type != reshade::api::resource_type::texture_2d) {
+            decision = Decision::SkippedNoTarget; break;
+        }
+        rt_w      = src_desc.texture.width;
+        rt_h      = src_desc.texture.height;
+        rt_format = static_cast<uint32_t>(src_desc.texture.format);
 
-    // Resolution gate: only fire when RT 0 is at backbuffer res.
-    // Prevents render_effects from latching to a small offscreen UI
-    // element (name plates, icons, cursor pre-render) — the "DoF
-    // doesn't work in some scenes" bug.
-    const auto bb_w = ::shadingway::domain::publishing_service().backbuffer_width();
-    const auto bb_h = ::shadingway::domain::publishing_service().backbuffer_height();
-    if (bb_w == 0 || bb_h == 0 ||
-        obs.rt_width != bb_w || obs.rt_height != bb_h) {
-        skipped_wrong_target_.fetch_add(1, std::memory_order_relaxed);
-        const uint64_t packed = (uint64_t(obs.rt_width) << 32) | uint64_t(obs.rt_height);
-        last_skipped_wh_.store(packed, std::memory_order_release);
-        obs.decision = Decision::SkippedWrongTarget;
-        push_observation(obs);
-        return;
-    }
+        // Resolution gate.
+        const auto bb_w = ::shadingway::domain::publishing_service().backbuffer_width();
+        const auto bb_h = ::shadingway::domain::publishing_service().backbuffer_height();
+        if (bb_w == 0 || bb_h == 0 || rt_w != bb_w || rt_h != bb_h) {
+            skipped_wrong_target_.fetch_add(1, std::memory_order_relaxed);
+            const uint64_t packed = (uint64_t(rt_w) << 32) | uint64_t(rt_h);
+            last_skipped_wh_.store(packed, std::memory_order_release);
+            decision = Decision::SkippedWrongTarget;
+            break;
+        }
 
-    // Once per frame.
-    uint64_t last = last_trigger_frame_.load(std::memory_order_acquire);
-    if (last >= current_frame) {
-        obs.decision = Decision::SkippedAlreadyFired;
-        push_observation(obs);
-        return;
-    }
-    if (!last_trigger_frame_.compare_exchange_strong(
-            last, current_frame,
-            std::memory_order_acq_rel, std::memory_order_acquire)) {
-        obs.decision = Decision::SkippedAlreadyFired;
-        push_observation(obs);
-        return;
-    }
+        // Once per frame.
+        uint64_t last = last_trigger_frame_.load(std::memory_order_acquire);
+        if (last >= current_frame) {
+            decision = Decision::SkippedAlreadyFired; break;
+        }
+        if (!last_trigger_frame_.compare_exchange_strong(
+                last, current_frame,
+                std::memory_order_acq_rel, std::memory_order_acquire)) {
+            decision = Decision::SkippedAlreadyFired; break;
+        }
 
-    // Target the UI shader's own RT slot 0. ReShade's effects process
-    // the pre-UI image; the UI then draws on top, untouched.
-    rt->render_effects(cmd_list, target, target);
-    triggers_total_.fetch_add(1, std::memory_order_relaxed);
-    const uint64_t packed = (uint64_t(obs.rt_width) << 32) | uint64_t(obs.rt_height);
-    last_target_wh_.store(packed, std::memory_order_release);
-    obs.decision = Decision::Fired;
-    push_observation(obs);
+        rt->render_effects(cmd_list, target, target);
+        triggers_total_.fetch_add(1, std::memory_order_relaxed);
+        const uint64_t packed = (uint64_t(rt_w) << 32) | uint64_t(rt_h);
+        last_target_wh_.store(packed, std::memory_order_release);
+        decision = Decision::Fired;
+    } while (false);
+
+    // Update the per-frame digest under the ring mutex. Render thread
+    // only path so the mutex is uncontested in steady state.
+    {
+        std::lock_guard lock(ring_mutex_);
+        if (!working_digest_valid_ || working_digest_.frame != current_frame) {
+            // Frame boundary — flush previous frame's accumulator into
+            // the ring and start a new one whose FIRST observation is
+            // the one we just made.
+            flush_digest_unlocked();
+            working_digest_.frame                 = current_frame;
+            working_digest_.first_pipeline_handle = ps_handle;
+            working_digest_.first_sha             = sha;
+            working_digest_.first_rt_width        = rt_w;
+            working_digest_.first_rt_height       = rt_h;
+            working_digest_.first_rt_format       = rt_format;
+            working_digest_.first_decision        = decision;
+            working_digest_valid_                 = true;
+        }
+        // Always tally.
+        ++working_digest_.total;
+        switch (decision) {
+            case Decision::Fired:               ++working_digest_.fired; break;
+            case Decision::SkippedWrongTarget:  ++working_digest_.wrong_target; break;
+            case Decision::SkippedAlreadyFired: ++working_digest_.already_fired; break;
+            case Decision::SkippedNoTarget:     ++working_digest_.no_target; break;
+            case Decision::SkippedDisabled:     ++working_digest_.disabled; break;
+        }
+    }
 }
 
 UiBypassService::Stats UiBypassService::stats() const {
@@ -160,17 +159,37 @@ UiBypassService::Stats UiBypassService::stats() const {
     return s;
 }
 
-std::vector<UiBypassService::Observation>
-UiBypassService::recent_observations(std::size_t limit) const {
-    std::vector<Observation> out;
-    std::lock_guard lock(ring_mutex_);
-    const std::size_t n = (limit == 0 || limit > ring_count_) ? ring_count_ : limit;
-    out.reserve(n);
-    // Walk backwards from ring_head_ (most recent first).
-    for (std::size_t i = 0; i < n; ++i) {
-        const std::size_t idx =
-            (ring_head_ + kRingCapacity - 1 - i) % kRingCapacity;
-        out.push_back(ring_[idx]);
+std::vector<UiBypassService::FrameDigest>
+UiBypassService::query_digests(const DigestQuery& q) const {
+    std::vector<FrameDigest> all;
+    {
+        std::lock_guard lock(ring_mutex_);
+        all.reserve(ring_count_ + 1);
+        // Walk oldest → newest from the ring.
+        const std::size_t start = (ring_count_ < kRingCapacity) ? 0 : ring_head_;
+        for (std::size_t i = 0; i < ring_count_; ++i) {
+            const std::size_t idx = (start + i) % kRingCapacity;
+            all.push_back(ring_[idx]);
+        }
+        // Include the in-flight working digest too — useful when the
+        // user is debugging the current frame.
+        if (working_digest_valid_) all.push_back(working_digest_);
+    }
+
+    // Filter and reverse to most-recent-first.
+    std::vector<FrameDigest> out;
+    out.reserve(all.size());
+    for (auto it = all.rbegin(); it != all.rend(); ++it) {
+        const auto& d = *it;
+        if (d.frame < q.since_frame) continue;
+        if (d.frame > q.until_frame) continue;
+        if (q.format_filter != 0 && d.first_rt_format != q.format_filter) continue;
+        if (!q.first_decision_in.empty()) {
+            if (std::find(q.first_decision_in.begin(), q.first_decision_in.end(),
+                          d.first_decision) == q.first_decision_in.end()) continue;
+        }
+        out.push_back(d);
+        if (out.size() >= q.limit) break;
     }
     return out;
 }
