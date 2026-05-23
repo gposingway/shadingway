@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <Project DefaultTargets="Build" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
   <PropertyGroup>
-    <Version>0.18.5.0</Version>
+    <Version>0.21.1.0</Version>
   </PropertyGroup>
   <PropertyGroup>
     <TargetName>shadingway</TargetName>
@@ -207,6 +207,7 @@
     <ClInclude Include="extraction\ui_bypass.h" />
     <ClInclude Include="ffxiv\group_signatures.h" />
     <ClInclude Include="ffxiv\known_hashes.h" />
+    <ClInclude Include="ffxiv\seed_loader.h" />
     <ClInclude Include="ffxiv\signature_registry.h" />
     <ClInclude Include="ffxiv\target_detector.h" />
     <ClInclude Include="integration\rest_detector.h" />
@@ -272,6 +273,7 @@
     <ClCompile Include="extraction\ui_bypass.cpp" />
     <ClCompile Include="ffxiv\group_signatures.cpp" />
     <ClCompile Include="ffxiv\known_hashes.cpp" />
+    <ClCompile Include="ffxiv\seed_loader.cpp" />
     <ClCompile Include="ffxiv\signature_registry.cpp" />
     <ClCompile Include="ffxiv\target_detector.cpp" />
     <ClCompile Include="integration\rest_detector.cpp" />

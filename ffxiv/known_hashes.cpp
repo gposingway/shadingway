@@ -1,20 +1,20 @@
 // shadingway/ffxiv/known_hashes.cpp
 //
-// Layer 1 static hash table. Values are copied verbatim from
-// REST-FFXIV/ReshadeEffectShaderToggler.ini (4lex4nder, MIT). Each section
-// corresponds to a [GroupN_PixelShaders] / [GroupN_ComputeShaders] block.
+// Layer 1 static hash table — EMBEDDED FALLBACK only as of v0.22.
+// Values are copied verbatim from REST-FFXIV/ReshadeEffectShaderToggler.ini
+// (4lex4nder, MIT). Used only when no runtime INI is dropped in the addon
+// folder. See seed_loader.{h,cpp} for the runtime-loader story.
 //
-// To update for a new FFXIV patch:
-//   1. Fetch the latest REST-FFXIV INI.
-//   2. Diff the hash arrays against the kPixel/kCompute initializers below.
-//   3. Replace the affected blocks; rebuild.
-// (Phase 5's Layer 3 probing will eventually do this automatically - until
-// then this is the source of truth.)
+// This file is no longer the source of truth — `shadingway-seed-hashes.ini`
+// (or REST's own INI) at runtime takes precedence. The compile-time arrays
+// here exist for first-launch convenience and as a safety net.
 
 #include "pch.h"
 #include "known_hashes.h"
+#include "seed_loader.h"
 
 #include <array>
+#include <unordered_map>
 
 namespace shadingway::ffxiv
 {
@@ -121,38 +121,35 @@ namespace shadingway::ffxiv
         // (Material) arrays in REST-FFXIV's INI. That's because the SAME pixel shader
         // writes to multiple MRT slots (slot 0 = normals, slot 1 = material).
         // Our `unordered_map<uint32_t, GroupId>` lookup can only return ONE group per
-        // hash; the last insertion wins. For Phase 1 observation this means we'll
-        // record those collisions as Material hits (Material entries come after
-        // Normals in kPixelEntries). Phase 2's extractor will need a multi-group
-        // model anyway - for now, this is logged so we understand the count.
-
-        const std::unordered_map<uint32_t, GroupId> &build_pixel_map()
-        {
-            static const std::unordered_map<uint32_t, GroupId> map = []
-            {
-                std::unordered_map<uint32_t, GroupId> m;
-                m.reserve(kPixelEntries.size() * 2);
-                for (const auto &e : kPixelEntries)
-                    m[e.hash] = e.group;
-                return m;
-            }();
-            return map;
-        }
-
-        const std::unordered_map<uint32_t, GroupId> &build_compute_map()
-        {
-            static const std::unordered_map<uint32_t, GroupId> map = []
-            {
-                std::unordered_map<uint32_t, GroupId> m;
-                m.reserve(kComputeEntries.size() * 2);
-                for (const auto &e : kComputeEntries)
-                    m[e.hash] = e.group;
-                return m;
-            }();
-            return map;
-        }
+        // hash; the last insertion wins. Material entries come after Normals in
+        // kPixelEntries so the recorded group is Material. Future enrichment
+        // (signature derivation) can produce a multi-group model.
 
     } // namespace
+
+    // v0.22 — embedded-fallback accessors. Called by seed_loader.cpp when
+    // no runtime INI is available. Same lazy-static lambda construction
+    // pattern as before; cheap to call repeatedly.
+
+    const std::unordered_map<uint32_t, GroupId>& embedded_pixel_hashes() {
+        static const std::unordered_map<uint32_t, GroupId> map = [] {
+            std::unordered_map<uint32_t, GroupId> m;
+            m.reserve(kPixelEntries.size() * 2);
+            for (const auto& e : kPixelEntries) m[e.hash] = e.group;
+            return m;
+        }();
+        return map;
+    }
+
+    const std::unordered_map<uint32_t, GroupId>& embedded_compute_hashes() {
+        static const std::unordered_map<uint32_t, GroupId> map = [] {
+            std::unordered_map<uint32_t, GroupId> m;
+            m.reserve(kComputeEntries.size() * 2);
+            for (const auto& e : kComputeEntries) m[e.hash] = e.group;
+            return m;
+        }();
+        return map;
+    }
 
     const char *group_name(GroupId g)
     {
@@ -244,24 +241,9 @@ namespace shadingway::ffxiv
         return 0;
     }
 
-    GroupId resolve_pixel_hash(uint32_t crc32)
-    {
-        const auto &m = build_pixel_map();
-        const auto it = m.find(crc32);
-        return (it == m.end()) ? GroupId::None : it->second;
-    }
-
-    GroupId resolve_compute_hash(uint32_t crc32)
-    {
-        const auto &m = build_compute_map();
-        const auto it = m.find(crc32);
-        return (it == m.end()) ? GroupId::None : it->second;
-    }
-
-    std::size_t total_known_pixel_hashes() { return build_pixel_map().size(); }
-    std::size_t total_known_compute_hashes() { return build_compute_map().size(); }
-
-    const std::unordered_map<uint32_t, GroupId> &known_pixel_hashes() { return build_pixel_map(); }
-    const std::unordered_map<uint32_t, GroupId> &known_compute_hashes() { return build_compute_map(); }
+    // resolve_pixel_hash / resolve_compute_hash / known_pixel_hashes /
+    // known_compute_hashes / total_known_*_hashes now live in seed_loader.cpp.
+    // They operate over the runtime-installed maps (which fall back to the
+    // embedded data above when no INI is present).
 
 } // namespace shadingway::ffxiv

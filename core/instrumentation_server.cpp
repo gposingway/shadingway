@@ -14,6 +14,7 @@
 #include "../pipeline/constant_discovery.h"
 #include "../pipeline/descriptor_tracking.h"
 #include "../ffxiv/known_hashes.h"
+#include "../ffxiv/seed_loader.h"
 #include "../ffxiv/signature_registry.h"
 #include "../integration/rest_detector.h"
 #include "../pipeline/event_log.h"
@@ -63,7 +64,7 @@ namespace shadingway::core
 
         // Mirrors <Version> in Shadingway.vcxproj. Surfaced via /build-info; bump
         // alongside the project version on each phase.
-        constexpr const char *kAddonVersion = "0.16.2.0";
+        constexpr const char *kAddonVersion = "0.21.1.0";
 
         // Compiler-stamped build timestamp. Lets clients verify "is this build what I
         // expect?" without trusting filesystem mtime. __DATE__/__TIME__ are populated
@@ -572,6 +573,45 @@ namespace shadingway::core
 
         svr.Get("/api/v1/pipeline/hashes", [](const httplib::Request &, httplib::Response &res)
                 { send_json(res, build_hashes_doc()); });
+
+        // v0.22 — seed-status endpoint. Reports where the Layer-1 hash table
+        // was loaded from (embedded, shadingway INI, or REST INI) and how
+        // many hashes per group. Diagnostic for the new file-based seed.
+        svr.Get("/api/v1/pipeline/seed-status", [](const httplib::Request &, httplib::Response &res) {
+            const auto s = ffxiv::current_seed_stats();
+            nlohmann::json per_group = nlohmann::json::array();
+            for (const auto& [gid, count] : s.per_group_count) {
+                per_group.push_back({
+                    {"group", ffxiv::group_name(static_cast<ffxiv::GroupId>(gid))},
+                    {"count", count},
+                });
+            }
+            send_json(res, {
+                {"source",                ffxiv::seed_source_name(s.source)},
+                {"source_path",           s.source_path.string()},
+                {"pixel_hashes_loaded",   s.pixel_hashes_loaded},
+                {"compute_hashes_loaded", s.compute_hashes_loaded},
+                {"groups_present",        s.groups_present},
+                {"per_group",             per_group},
+                {"warnings",              s.warnings},
+                {"loaded_at_iso",         s.loaded_at_iso},
+            });
+        });
+
+        // POST /api/v1/pipeline/seed-status/reload — re-read the seed
+        // INI from disk and re-install the maps. Hot-reloadable; the
+        // hash overrides table and any signature-derived promotions
+        // survive (they live in separate state).
+        svr.Post("/api/v1/pipeline/seed-status/reload", [](const httplib::Request &, httplib::Response &res) {
+            const auto s = ffxiv::load_seed();
+            send_json(res, {
+                {"ok", true},
+                {"source", ffxiv::seed_source_name(s.source)},
+                {"pixel_hashes_loaded",   s.pixel_hashes_loaded},
+                {"compute_hashes_loaded", s.compute_hashes_loaded},
+                {"warnings", s.warnings},
+            });
+        });
 
         svr.Get("/api/v1/pipeline/frame-stats", [](const httplib::Request &, httplib::Response &res)
                 { send_json(res, build_frame_stats_doc()); });

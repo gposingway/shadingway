@@ -25,6 +25,7 @@
 #include "core/ops_jobs.h"
 #include "core/safe_call.h"
 #include "core/settings.h"
+#include "ffxiv/seed_loader.h"
 #include "ffxiv/signature_registry.h"
 #include "ffxiv/target_detector.h"
 #include "extraction/constant_extraction.h"
@@ -236,6 +237,23 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD fdwReason, LPVOID /*lpReserved*/)
         core::set_target_info(target_info);
         const auto rest_info = integration::detect_rest(hModule);
         core::set_rest_info(rest_info);
+
+        // v0.22 — install the seed truth before anything else reads from the
+        // Layer-1 maps. Precedence: shadingway-seed-hashes.ini > REST INI >
+        // embedded compile-time arrays. The embedded fallback is a safety
+        // net for first-launch when neither INI is present.
+        {
+            const auto seed = ffxiv::load_seed();
+            logging::info(std::format(
+                "DllMain: seed loaded from {} ({} pixel + {} compute hashes across {} groups)",
+                ffxiv::seed_source_name(seed.source),
+                seed.pixel_hashes_loaded,
+                seed.compute_hashes_loaded,
+                seed.groups_present));
+            for (const auto& w : seed.warnings) {
+                logging::warning(w);
+            }
+        }
 
         // v0.16.8: load the discovery cache. If the cache's exe_version
         // matches the live target's, replay all discovered (crc32 → group)
