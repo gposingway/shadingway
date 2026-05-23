@@ -511,6 +511,29 @@ void register_routes(httplib::Server& svr) {
     svr.Get("/api/v1/publishing", [](const httplib::Request&, httplib::Response& res) {
         const auto stats = domain::publishing_service().stats();
         const auto sess  = infra::state_repository().session();
+        const auto snaps = domain::publishing_service().surface_snapshots();
+
+        // Per-surface breakdown so a low copy_count / high
+        // skipped_shape_mismatch lights up the offending surface
+        // without guesswork. locked_format is the reshade::api::format
+        // enum value of the first capture; suspicious mismatches show
+        // up as a value that doesn't match what the canonical pass
+        // outputs.
+        nlohmann::json by_surface = nlohmann::json::array();
+        for (const auto& [name, snap] : snaps) {
+            by_surface.push_back({
+                {"name",                   name},
+                {"bound",                  snap.bound},
+                {"copy_count",             snap.copy_count},
+                {"last_capture_frame",     snap.last_capture_frame},
+                {"skipped_shape_mismatch", snap.skipped_shape_mismatch},
+                {"locked_width",           snap.locked_width},
+                {"locked_height",          snap.locked_height},
+                {"locked_format",          snap.locked_format},
+                {"last_error",             snap.last_error},
+            });
+        }
+
         send_json(res, {
             {"publishing_mode",          domain::publishing_mode_name(sess.publishing_mode())},
             {"surface_count",            stats.surface_count},
@@ -521,6 +544,7 @@ void register_routes(httplib::Server& svr) {
             {"backbuffer_width",         stats.backbuffer_width},
             {"backbuffer_height",        stats.backbuffer_height},
             {"runtime_attached",         stats.runtime_attached},
+            {"by_surface",               by_surface},
         });
     });
 

@@ -156,6 +156,22 @@ std::atomic<uint64_t> g_current_frame{0};
 uint64_t current_frame() { return g_current_frame.load(std::memory_order_acquire); }
 
 // ─────────────────────────────────────────────────────────────────────
+// Per-frame counter batching
+// ─────────────────────────────────────────────────────────────────────
+//
+// on_draw / on_dispatch used to acquire the repository mutex per
+// event just to bump Session.counters.{draws,dispatches}. With ~14k
+// classified draws/frame at 60Hz that was 800k+ uncontested-but-
+// still-not-free lock acquisitions per second.
+//
+// The hot path now does a single relaxed atomic increment. The
+// on_reshade_present handler flushes the accumulated counts into
+// Session under the repo mutex ONCE per frame.
+
+std::atomic<uint64_t> g_pending_draws{0};
+std::atomic<uint64_t> g_pending_dispatches{0};
+
+// ─────────────────────────────────────────────────────────────────────
 // Per-cmd_list state
 // ─────────────────────────────────────────────────────────────────────
 //
@@ -414,11 +430,10 @@ bool on_draw(reshade::api::command_list* cmd_list,
     const auto group = pipeline_group_and_note(state->active_ps_handle);
     if (group == domain::ShaderGroup::None) return false;
 
-    // Draw counter still goes through the repo (unique_lock + bump).
-    // Could be batched per-frame via an atomic; deferred until a
-    // measurement says it matters.
-    ::shadingway::infra::state_repository().mutate_session(
-        [](domain::Session& s) { s.note_draw(); });
+    // Relaxed atomic increment — flushed to Session.counters once per
+    // present in on_reshade_present. Replaces the per-draw repo
+    // mutex acquire.
+    g_pending_draws.fetch_add(1, std::memory_order_relaxed);
 
     ::shadingway::domain::publishing_service().observe_draw(
         cmd_list, group,
@@ -442,8 +457,9 @@ bool on_dispatch(reshade::api::command_list* cmd_list,
 
     const auto group = pipeline_group_and_note(state->active_cs_handle);
 
-    ::shadingway::infra::state_repository().mutate_session(
-        [](domain::Session& s) { s.note_dispatch(); });
+    // Relaxed atomic increment — flushed to Session.counters once per
+    // present.
+    g_pending_dispatches.fetch_add(1, std::memory_order_relaxed);
 
     if (group != domain::ShaderGroup::None) {
         ::shadingway::domain::publishing_service().observe_dispatch(
@@ -459,14 +475,26 @@ bool on_dispatch(reshade::api::command_list* cmd_list,
 // resolution gate.
 void on_reshade_present(reshade::api::effect_runtime* /*runtime*/) {
     if (!g_addon_enabled.load(std::memory_order_acquire)) return;
+
+    // Drain the per-frame atomic deltas in one mutate_session call so
+    // Session.counters stays accurate without paying a repo-mutex
+    // acquire per classified draw / dispatch.
+    const auto draws_delta =
+        g_pending_draws.exchange(0, std::memory_order_relaxed);
+    const auto dispatches_delta =
+        g_pending_dispatches.exchange(0, std::memory_order_relaxed);
+
     uint64_t frame_after = 0;
-    state_repository().mutate_session([&frame_after](domain::Session& s) {
-        s.note_present();
-        frame_after = s.frame_index();
-        // Bootstrapping → Discovering on first present.
-        if (s.activity() == domain::Activity::Bootstrapping)
-            s.promote_to_discovering();
-    });
+    state_repository().mutate_session(
+        [draws_delta, dispatches_delta, &frame_after](domain::Session& s) {
+            if (draws_delta || dispatches_delta)
+                s.add_counters(draws_delta, dispatches_delta);
+            s.note_present();
+            frame_after = s.frame_index();
+            // Bootstrapping → Discovering on first present.
+            if (s.activity() == domain::Activity::Bootstrapping)
+                s.promote_to_discovering();
+        });
     g_current_frame.store(frame_after, std::memory_order_release);
     ::shadingway::domain::publishing_service().refresh_backbuffer_size();
 }

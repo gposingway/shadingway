@@ -113,6 +113,14 @@ public:
     void note_dispatch()   { ++counters_.dispatches; }
     void note_pipeline()   { ++counters_.pipelines; }
 
+    // Bulk-add counters. reshade_bridge accumulates draws/dispatches
+    // via atomic deltas on the hot path and flushes here once per
+    // present so we don't take the repository mutex per event.
+    void add_counters(uint64_t draws, uint64_t dispatches) {
+        counters_.draws      += draws;
+        counters_.dispatches += dispatches;
+    }
+
     // ── Training updates ─────────────────────────────────────────────
 
     void record_training_run(TrainingState state) {

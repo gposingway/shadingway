@@ -288,6 +288,7 @@ void PublishingService::observe_draw(reshade::api::command_list* cmd_list,
             // the whole point of the lock; just count it so the gate
             // is observable.
             skipped_shape_mismatch_.fetch_add(1, std::memory_order_relaxed);
+            ++owned.skipped_shape_mismatch;
             continue;
         }
 
@@ -462,13 +463,17 @@ PublishingService::surface_snapshots() const {
     out.reserve(owned_.size());
     for (const auto& [name, owned] : owned_) {
         SurfaceSnapshot s;
-        s.bound               = owned.bound;
-        s.copy_count          = owned.copy_count;
-        s.last_capture_frame  = owned.last_capture_frame;
-        s.reshade_resource_id = owned.texture.handle == 0
+        s.bound                = owned.bound;
+        s.copy_count           = owned.copy_count;
+        s.last_capture_frame   = owned.last_capture_frame;
+        s.reshade_resource_id  = owned.texture.handle == 0
             ? 0
             : fnv1a_hash_handle(owned.texture.handle);
-        s.last_error          = owned.last_error;
+        s.skipped_shape_mismatch = owned.skipped_shape_mismatch;
+        s.locked_width         = owned.src_width;
+        s.locked_height        = owned.src_height;
+        s.locked_format        = static_cast<uint32_t>(owned.src_format);
+        s.last_error           = owned.last_error;
         out.emplace(name, std::move(s));
     }
     return out;

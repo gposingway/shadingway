@@ -131,6 +131,15 @@ public:
         uint64_t    copy_count           = 0;
         uint64_t    last_capture_frame   = 0;
         uint64_t    reshade_resource_id  = 0;  // hashed handle
+        uint64_t    skipped_shape_mismatch = 0;
+        // Locked shape — what the surface's first capture pinned us
+        // to. Subsequent draws with a different (w,h,format) hit
+        // skipped_shape_mismatch instead of reallocating. If a
+        // surface's capture count is suspiciously low, this tells
+        // you whether the lock landed on a useful format or not.
+        uint32_t    locked_width         = 0;
+        uint32_t    locked_height        = 0;
+        uint32_t    locked_format        = 0;  // reshade::api::format as uint32_t
         std::string last_error;
     };
     std::unordered_map<std::string, SurfaceSnapshot> surface_snapshots() const;
@@ -162,6 +171,11 @@ private:
         bool                        bound       = false; // update_texture_bindings called
         uint64_t                    copy_count  = 0;
         uint64_t                    last_capture_frame = 0;
+        // Per-surface tally of source draws skipped because the source
+        // RT's (w,h,format) didn't match the locked owned-texture
+        // shape. Surfaced via SurfaceSnapshot so we can spot a surface
+        // that locked itself to a non-canonical format on first hit.
+        uint64_t                    skipped_shape_mismatch = 0;
         std::string                 last_error;
     };
 
