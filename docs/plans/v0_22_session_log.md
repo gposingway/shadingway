@@ -24,6 +24,24 @@ shape emerges.
 
 ---
 
+## ⚠ Environmental constraint discovered — push to origin blocked
+
+`git push` to GitHub hangs indefinitely (timeout 30s, exit 124). Credential
+helper is `manager` (Windows Credential Manager); `git ls-remote` succeeds
+(read works) but `git push` blocks. Most likely cause: write credentials
+require interactive PAT or device-flow auth that this autonomous session
+can't satisfy.
+
+**Decision**: continue committing locally. User can push everything in the
+morning with `git push -u origin v0.22-training-lifecycle`. All commits
+are well-formed; no work is at risk, just not visible on origin until the
+user authenticates.
+
+Updating the session plan: push attempts dropped from per-phase
+checklist; local commits proceed normally.
+
+---
+
 ## Entry 1 — provisional seed_loader.h sketched
 
 Wrote `ffxiv/seed_loader.h` describing the runtime INI-loader interface.

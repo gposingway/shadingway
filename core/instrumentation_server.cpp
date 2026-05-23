@@ -16,6 +16,7 @@
 #include "../ffxiv/known_hashes.h"
 #include "../ffxiv/seed_loader.h"
 #include "../ffxiv/signature_registry.h"
+#include "../ffxiv/signature_synthesizer.h"
 #include "../integration/rest_detector.h"
 #include "../pipeline/event_log.h"
 #include "../pipeline/event_metrics.h"
@@ -64,7 +65,7 @@ namespace shadingway::core
 
         // Mirrors <Version> in Shadingway.vcxproj. Surfaced via /build-info; bump
         // alongside the project version on each phase.
-        constexpr const char *kAddonVersion = "0.21.1.0";
+        constexpr const char *kAddonVersion = "0.21.2.0";
 
         // Compiler-stamped build timestamp. Lets clients verify "is this build what I
         // expect?" without trusting filesystem mtime. __DATE__/__TIME__ are populated
@@ -1025,6 +1026,95 @@ namespace shadingway::core
                  {
         ffxiv::signature_registry().reset_to_defaults();
         send_json(res, {{"ok", true}, {"count", ffxiv::signature_registry().all().size()}}); });
+
+        // v0.21.2 — Phase 2: signature derivation kernel.
+        //
+        // POST /api/v1/signatures/derive
+        //   Body (all optional):
+        //     {
+        //       "min_members": 3,           // min seed members to derive
+        //       "sample_cap": 5,            // diagnostic sample size
+        //       "bytecode_tolerance": 0.20, // ± buffer on size bounds
+        //       "acceptance_threshold": 0.95,
+        //       "require_bind_count": false,
+        //       "persist": false            // install acceptable results
+        //     }
+        //
+        //   Returns per-group derivation report. When persist=true,
+        //   acceptable signatures are added to (or replaced in) the
+        //   live registry under names like "auto:Normals".
+        svr.Post("/api/v1/signatures/derive", [](const httplib::Request &req, httplib::Response &res) {
+            ffxiv::DerivationConfig cfg;
+            bool persist = false;
+            if (!req.body.empty()) {
+                try {
+                    auto j = nlohmann::json::parse(req.body);
+                    if (j.contains("min_members") && j["min_members"].is_number_integer())
+                        cfg.min_members_for_derivation = j["min_members"].get<std::size_t>();
+                    if (j.contains("sample_cap") && j["sample_cap"].is_number_integer())
+                        cfg.sample_cap = j["sample_cap"].get<std::size_t>();
+                    if (j.contains("bytecode_tolerance") && j["bytecode_tolerance"].is_number())
+                        cfg.bytecode_size_tolerance = j["bytecode_tolerance"].get<float>();
+                    if (j.contains("acceptance_threshold") && j["acceptance_threshold"].is_number())
+                        cfg.acceptance_threshold = j["acceptance_threshold"].get<float>();
+                    if (j.contains("require_bind_count") && j["require_bind_count"].is_boolean())
+                        cfg.require_bind_count = j["require_bind_count"].get<bool>();
+                    if (j.contains("persist") && j["persist"].is_boolean())
+                        persist = j["persist"].get<bool>();
+                } catch (const std::exception& e) {
+                    send_error(res, 400, std::string("invalid body: ") + e.what()); return;
+                }
+            }
+
+            const auto results = ffxiv::derive_signatures(cfg);
+
+            auto sample_to_json = [](const ffxiv::DerivationSampleShader& s) {
+                return nlohmann::json{
+                    {"sha256",        s.sha256},
+                    {"crc32",         s.crc32},
+                    {"is_compute",    s.is_compute},
+                    {"bytecode_size", s.bytecode_size},
+                    {"actual_group",  s.actual_group},
+                };
+            };
+
+            nlohmann::json arr = nlohmann::json::array();
+            for (const auto& r : results) {
+                nlohmann::json fn = nlohmann::json::array();
+                for (const auto& s : r.false_negative_samples)    fn.push_back(sample_to_json(s));
+                nlohmann::json cp = nlohmann::json::array();
+                for (const auto& s : r.conflict_positive_samples) cp.push_back(sample_to_json(s));
+                nlohmann::json wp = nlohmann::json::array();
+                for (const auto& s : r.wild_positive_samples)     wp.push_back(sample_to_json(s));
+
+                arr.push_back({
+                    {"group",                ffxiv::group_name(r.group)},
+                    {"seed_members",         r.seed_members},
+                    {"seed_members_parsed",  r.seed_members_parsed},
+                    {"true_positives",       r.true_positives},
+                    {"false_negatives",      r.false_negatives},
+                    {"conflict_positives",   r.conflict_positives},
+                    {"wild_positives",       r.wild_positives},
+                    {"confidence",           r.confidence},
+                    {"acceptable",           r.acceptable},
+                    {"notes",                r.notes},
+                    {"candidate_signature",  ffxiv::SignatureRegistry::signature_to_json(r.candidate)},
+                    {"false_negative_samples",    fn},
+                    {"conflict_positive_samples", cp},
+                    {"wild_positive_samples",     wp},
+                });
+            }
+
+            std::size_t installed = 0;
+            if (persist) installed = ffxiv::install_derived(results);
+
+            send_json(res, {
+                {"derived_count", results.size()},
+                {"installed",     installed},
+                {"persisted",     persist},
+                {"results",       arr},
+            });
+        });
 
         // POST /api/v1/signatures/re-resolve - apply the current signature library
         // against every captured profile.
