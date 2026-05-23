@@ -204,3 +204,111 @@ rebuilt at 0.30.0.0.
 
 Outstanding optional work: ImGui overlay rewrite against aggregates,
 compute-path MotionVectors. Neither is on the 1:1 critical path.
+
+---
+
+## Live-validation pass + iteration (v0.30.5 → v0.30.11)
+
+In-game probing against FFXIV 7.5 surfaced and closed a stack of
+real-world bugs without ever fully cycling the architecture, only
+the binary:
+
+### v0.30.7 — `infra::addon_paths`
+
+ReShade addons load inside the host process so
+`std::filesystem::current_path()` is the *game* directory, not the
+directory containing `shadingway.addon`. Every "find foo.ini next
+to the addon" lookup was resolving against the game install. Fixed
+by capturing the addon module's `HMODULE` in `DllMain` and routing
+file lookups through `addon_path_for(filename)`.
+
+Paired with a new `domain::Configuration` aggregate (`enabled`,
+`seed_ini_path`, `rest_ini_path`, `rest_addon_path`,
+`publishing_mode_override`, `debug_logging`) persisted alongside
+Session in `shadingway-state.json`. `/api/v1/config` GET/PUT
+hot-reloads dependents via `shadingway::composition::*`.
+
+### v0.30.8 — backbuffer-resolution capture gate
+
+Live data: 1310 publish-bindings in 14k frames. Root cause: FFXIV
+fires Normals-classified shaders on shadow maps, reflection
+captures, scaled passes — every RT shape change tripped a realloc
+which reset `owned.bound` which re-called
+`update_texture_bindings`. Hundreds of GPU resource recreations
+per second.
+
+Fix: cache the swap-chain dims via
+`effect_runtime::get_screenshot_width_and_height` (refreshed each
+present), skip captures whose RT doesn't match. Reduced binds to
+~6 per session.
+
+### v0.30.9 — shape-lock policy
+
+Even with size matching, the same g-buffer at backbuffer-res fires
+in *multiple DXGI formats*. The realloc path still triggered the
+flood. Policy change: once an owned texture is allocated, its
+shape is locked. Mismatched draws are *skipped* instead of
+realloc'ing. Genuine swap-chain resize releases all owned
+textures and unbinds from ReShade, so the next valid draw re-locks
+cleanly.
+
+Result: **1 bind per surface for the entire session**.
+
+### v0.30.10 — seed INI name-resolver
+
+`resolve_group_by_name` matched against `"motionvectors"` /
+`"beforewaterenvfogeffects"`, but REST's actual published INI
+uses human-readable strings: `"Motion vectors"`, `"Decal normals
+(water only)"`, `"Before: Water, Env fog, Effects"`. Every
+`Name=` line failed resolution, the parser threw away every shader
+hash because no group could be matched. Normalised both sides by
+stripping all non-alphanumeric characters before compare.
+
+### v0.30.11 — master kill switch + comprehensive control API
+
+Configuration gains `enabled` (default true). When false, every
+hot-path event handler short-circuits on a single atomic load. The
+disable transition also releases owned publishing textures and
+unbinds the SRVs. Logging stays on. Persistent across launches.
+
+New endpoints, all designed so the
+`INI → classification → derived signatures → publish` loop runs
+entirely live with no game restart:
+
+  - `POST /api/v1/seed/upload` — INI body, parse + reclassify
+  - `POST /api/v1/control/{enable,disable,reclassify,reset-shaders,reload-effects}`
+  - `POST /api/v1/publishing/reset` — unbind + release owned
+  - `POST /api/v1/state/reload` — re-read state JSON from disk
+  - `GET  /api/v1/` — endpoint index
+
+Plumbed via `StateRepository::reclassify_all(callable)`,
+`PublishingService::{reset_all,request_reload_effects}`, and
+`rest::parse_seed_text(string)`.
+
+### Live loop validated (FFXIV 7.5 / 4K)
+
+With the 4lex4nder/ReshadeEffectShaderToggler-FFXIV INI in place:
+
+```
+INI on disk (47 px + 1 cs hashes from REST 2024 for FFXIV 7.1)
+  ↓ load_seed at boot
+Layer-1 classifies 5 shaders → UI group, 1 → MotionVectors, etc.
+  ↓ GET /api/v1/training/preview
+Synthesizer derives auto:UI (5 members + 19 wild positives)
+  ↓ POST /api/v1/training/run
+Library: 1 → 3 signatures
+  ↓ POST /api/v1/control/reclassify
+19 shaders resolved (None → UI), provenance L1 → L2
+  ↓ next observe_draw on those shaders
+Surface UI bound_count: 5 → 7 (automatic, no further action)
+```
+
+The 2 Decal-normals CRC32s in the INI matched zero shaders in the
+live 29998-shader population — confirming the hash-drift between
+FFXIV 7.1 (INI's vintage) and 7.5 (live). The patch-resilient
+answer is exactly this: bootstrap tiny seeds from INI, generalise
+via Layer-2 structural intersection, retire the INI's role.
+
+Two binds total across the whole session: NORMALS and MATERIAL,
+both at 3840x2160. `skipped_shape_mismatch` collects the
+format-flipped Normals draws (~2k) so the gate is observable.
