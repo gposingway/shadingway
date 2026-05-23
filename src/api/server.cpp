@@ -389,6 +389,9 @@ void register_routes(httplib::Server& svr) {
             {"surface_count",            stats.surface_count},
             {"total_copies",             stats.total_copies},
             {"total_bindings_published", stats.total_bindings_published},
+            {"skipped_size_mismatch",    stats.skipped_size_mismatch},
+            {"backbuffer_width",         stats.backbuffer_width},
+            {"backbuffer_height",        stats.backbuffer_height},
             {"runtime_attached",         stats.runtime_attached},
         });
     });
@@ -484,12 +487,16 @@ void register_routes(httplib::Server& svr) {
 
     // ── Seed ──
     // Layer-1 hash seed provenance: which file the hashes came from,
-    // counts by stage, parse warnings.
+    // counts by stage, parse warnings, and every path the loader
+    // tried (helpful when source_name is "none").
     svr.Get("/api/v1/seed", [](const httplib::Request&, httplib::Response& res) {
         const auto& cs = domain::classification_service();
+        nlohmann::json attempted = nlohmann::json::array();
+        for (const auto& p : cs.seed_attempted_paths()) attempted.push_back(p.string());
         send_json(res, {
             {"source_name",     cs.seed_source_name()},
             {"source_path",     cs.seed_source_path().string()},
+            {"attempted_paths", attempted},
             {"pixel_hashes",    cs.seed_pixel_count()},
             {"compute_hashes",  cs.seed_compute_count()},
             {"warnings",        cs.seed_load_warnings()},

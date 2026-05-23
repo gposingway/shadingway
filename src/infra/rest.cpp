@@ -197,15 +197,17 @@ const RestPresence& cached_rest_presence() { return g_last_rest_presence; }
 SeedLoadResult load_seed() {
     const auto cfg = state_repository().configuration();
 
+    std::vector<std::filesystem::path> attempted;
+
     // Resolution order:
-    //   1. configured seed_ini_path override
-    //   2. shadingway-seed-hashes.ini in addon_dir
-    //   3. configured rest_ini_path override
-    //   4. ReshadeEffectShaderToggler.ini in addon_dir
+    //   1. configured seed_ini_path override (or default shadingway INI)
+    //   2. configured rest_ini_path override (or default REST INI)
     const auto sw   = resolve_override(cfg.seed_ini_path(), kShadingwaySeed);
+    if (!sw.empty()) attempted.push_back(sw);
     if (!sw.empty() && std::filesystem::exists(sw)) {
         auto r = parse_rest_ini(sw, SeedLoadResult::Source::ShadingwayIni);
         if (!r.pixel_hashes.empty() || !r.compute_hashes.empty()) {
+            r.attempted_paths = std::move(attempted);
             ::shadingway::logging::info(
                 "rest: loaded " + std::to_string(r.pixel_hashes.size()) + " pixel + " +
                 std::to_string(r.compute_hashes.size()) + " compute seed hashes from " +
@@ -215,9 +217,11 @@ SeedLoadResult load_seed() {
     }
 
     const auto rest = resolve_override(cfg.rest_ini_path(), kRestIni);
+    if (!rest.empty()) attempted.push_back(rest);
     if (!rest.empty() && std::filesystem::exists(rest)) {
         auto r = parse_rest_ini(rest, SeedLoadResult::Source::RestIni);
         if (!r.pixel_hashes.empty() || !r.compute_hashes.empty()) {
+            r.attempted_paths = std::move(attempted);
             ::shadingway::logging::info(
                 "rest: loaded " + std::to_string(r.pixel_hashes.size()) + " pixel + " +
                 std::to_string(r.compute_hashes.size()) + " compute seed hashes from REST INI " +
@@ -228,10 +232,15 @@ SeedLoadResult load_seed() {
 
     SeedLoadResult empty;
     empty.source = SeedLoadResult::Source::None;
+    empty.attempted_paths = std::move(attempted);
+    std::string tried;
+    for (const auto& p : empty.attempted_paths) {
+        if (!tried.empty()) tried += "; ";
+        tried += p.string();
+    }
     ::shadingway::logging::info(
-        std::string("rest: no seed INI found (tried '") + sw.string() +
-        "' and '" + rest.string() +
-        "'); classification will rely on Layer-2 signatures alone");
+        std::string("rest: no seed INI found (tried: ") + tried +
+        "); classification will rely on Layer-2 signatures alone");
     return empty;
 }
 

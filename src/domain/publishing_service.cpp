@@ -84,7 +84,18 @@ void PublishingService::on_destroy_device(reshade::api::device* /*dev*/) {
 
 void PublishingService::on_init_runtime(reshade::api::effect_runtime* rt) {
     runtime_.store(rt, std::memory_order_release);
+    refresh_backbuffer_size();
     ::shadingway::logging::info("publishing: runtime attached");
+}
+
+void PublishingService::refresh_backbuffer_size() {
+    auto* rt = runtime_.load(std::memory_order_acquire);
+    if (rt == nullptr) return;
+    uint32_t w = 0, h = 0;
+    rt->get_screenshot_width_and_height(&w, &h);
+    if (w == 0 || h == 0) return;
+    backbuffer_width_.store(w,  std::memory_order_release);
+    backbuffer_height_.store(h, std::memory_order_release);
 }
 
 void PublishingService::on_destroy_runtime(reshade::api::effect_runtime* /*rt*/) {
@@ -218,6 +229,19 @@ void PublishingService::observe_draw(reshade::api::command_list* cmd_list,
         const auto src_desc = dev->get_resource_desc(src_res);
         if (src_desc.type != reshade::api::resource_type::texture_2d) continue;
 
+        // Backbuffer-resolution gate. FFXIV's "Normals group" also fires
+        // on shadow maps, reflections, and downscaled passes; without
+        // this gate those would constantly realloc our owned texture
+        // and re-call update_texture_bindings. Only capture draws whose
+        // RT matches the swap-chain resolution.
+        const uint32_t bb_w = backbuffer_width_.load(std::memory_order_acquire);
+        const uint32_t bb_h = backbuffer_height_.load(std::memory_order_acquire);
+        if (bb_w != 0 && bb_h != 0 &&
+            (src_desc.texture.width != bb_w || src_desc.texture.height != bb_h)) {
+            skipped_size_mismatch_.fetch_add(1, std::memory_order_relaxed);
+            continue;
+        }
+
         // Allocate/match owned texture under mutex_.
         std::lock_guard lock(mutex_);
         auto& owned = owned_[e.name];
@@ -252,8 +276,16 @@ void PublishingService::observe_draw(reshade::api::command_list* cmd_list,
                 rt->update_texture_bindings(e.name.c_str(), owned.srv, owned.srv_srgb);
                 owned.bound = true;
                 bindings_published_.fetch_add(1, std::memory_order_relaxed);
-                ::shadingway::logging::info(
-                    std::string("publishing: bound '") + e.name + "' to ReShade");
+                // info-level only on the FIRST successful bind for this
+                // surface, otherwise reduce to debug — repeated rebinds
+                // (which the resolution gate should now prevent but can
+                // still happen on legitimate resize) just flood the ring.
+                const bool first_for_surface = (owned.copy_count == 1);
+                const std::string msg =
+                    std::string("publishing: bound '") + e.name + "' to ReShade (" +
+                    std::to_string(owned.src_width) + "x" + std::to_string(owned.src_height) + ")";
+                if (first_for_surface) ::shadingway::logging::info(msg);
+                else                   ::shadingway::logging::debug(msg);
             }
         }
     }
@@ -268,6 +300,9 @@ PublishingService::Stats PublishingService::stats() const {
     s.surface_count            = table_.size();
     s.total_copies             = copies_total_.load(std::memory_order_acquire);
     s.total_bindings_published = bindings_published_.load(std::memory_order_acquire);
+    s.skipped_size_mismatch    = skipped_size_mismatch_.load(std::memory_order_acquire);
+    s.backbuffer_width         = backbuffer_width_.load(std::memory_order_acquire);
+    s.backbuffer_height        = backbuffer_height_.load(std::memory_order_acquire);
     s.runtime_attached         = runtime_.load(std::memory_order_acquire) != nullptr;
     return s;
 }

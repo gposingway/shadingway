@@ -46,6 +46,9 @@ struct SeedLoadResult {
     std::unordered_map<uint32_t, domain::ShaderGroup>  pixel_hashes;
     std::unordered_map<uint32_t, domain::ShaderGroup>  compute_hashes;
     std::vector<std::string>                    warnings;
+    // Every path the loader checked, in order. Useful for diagnosing
+    // "why did nothing load?" without alt-tabbing to the log file.
+    std::vector<std::filesystem::path>          attempted_paths;
 };
 
 const char* seed_source_name(SeedLoadResult::Source s);

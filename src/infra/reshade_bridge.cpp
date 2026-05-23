@@ -327,7 +327,8 @@ bool on_dispatch(reshade::api::command_list* cmd_list,
 }
 
 // reshade_present: per-frame tick. Drives Session.activity transitions
-// + counters.
+// + counters; refreshes the cached backbuffer size for the publishing
+// resolution gate.
 void on_reshade_present(reshade::api::effect_runtime* /*runtime*/) {
     state_repository().mutate_session([](domain::Session& s) {
         s.note_present();
@@ -335,6 +336,7 @@ void on_reshade_present(reshade::api::effect_runtime* /*runtime*/) {
         if (s.activity() == domain::Activity::Bootstrapping)
             s.promote_to_discovering();
     });
+    ::shadingway::domain::publishing_service().refresh_backbuffer_size();
 }
 
 // init_device: log + populate target info. The actual target detection

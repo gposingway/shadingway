@@ -52,7 +52,8 @@ void wire_classification_service() {
     cs.set_seed_provenance(
         shadingway::infra::seed_source_name(seed.source),
         seed.source_path,
-        seed.warnings);
+        seed.warnings,
+        seed.attempted_paths);
     cs.set_seed_pixel(std::move(seed.pixel_hashes));
     cs.set_seed_compute(std::move(seed.compute_hashes));
     shadingway::logging::info(
