@@ -384,3 +384,60 @@ Outstanding content gaps:
 - MOTIONVECTORS — compute SRV path is intentionally deferred; the
   table entry has rt_index=-1 so observe_draw skips it cleanly.
   Needs per-cmd_list descriptor tracking to capture.
+
+### DECALS_WATER bootstrap at Costa del Sol
+
+Repeated the workflow for the water-specific group, with an
+investigative twist: the discriminator for water-specific shaders
+isn't structural shape — water shaders have the same 5-RT MRT
+shape as general decals. The discriminator is *activity context*:
+they only bind heavily when water is on screen.
+
+Steps:
+1. Surveyed bound None pixel shaders in an indoor scene. Three
+   5-RT shaders showed up but with 60–80k binds each, ruling them
+   out as water-only (they render in non-water scenes too).
+2. User navigated to Costa del Sol (open ocean). Re-surveyed.
+   Three new 5-RT pixel shaders appeared with ~1000 binds each
+   and `last_seen_frame` within the last few seconds —
+   `4d1e5f160786`, `5dbf44ef0dca`, `0e33219ac5a6`. Activity-
+   contextual signal that they're water-related.
+3. Inspected DXBC details. Two of the three (`4d1e5f`, `0e33219`)
+   share the same vertex layout: SV_POSITION + TEXCOORD0..4 +
+   TEXCOORD7 + COLOR0 — TEXCOORD7 *without* TEXCOORD6, distinct
+   from DecalNormals which uses TEXCOORD6+7. The third
+   (`5dbf44`) had only 6 inputs and no COLOR — outlier.
+4. First synthesis attempt with the outlier: candidate signature
+   relaxed min_input_count to 6 and dropped the COLOR predicate,
+   producing 2758 wild positives. Too permissive.
+5. Cleared the outlier. Found 53 unbound 5-RT 8-input shaders
+   with the TEXCOORD7-no-TEXCOORD6 marker — pre-compiled water
+   shaders for content not currently loaded. Added `d51e0fe1a7a2`
+   as a third member.
+6. Re-synthesis: candidate now requires exact 5 outputs, ≥8
+   inputs, TEXCOORD-at-registers-1..6 + COLOR-at-register-7.
+   958 wild positives — still chunky but the structural shape is
+   defensible.
+7. `/training/run` installed `auto:DecalNormalsWaterOnly`.
+   `/control/reclassify` resolved 1112 None-classified shaders
+   (the union of DecalNormals refinement + DecalNormalsWaterOnly's
+   wild positives). skipped_manual=6 (3 + 3).
+8. DECALS_WATER surface lit up immediately: 22,600 captures
+   across the 5 bound water-decal shaders at Costa del Sol within
+   2 seconds. ALBEDO + DECALS also jumped (DecalNormals signature
+   was refined and caught +154 wild positives).
+
+**5 of 6 engine textures now live** (NORMALS, MATERIAL, DECALS,
+ALBEDO, DECALS_WATER). Library = 1 builtin + 4 persisted derived
+signatures. The 958-wild-positive count for DecalNormalsWaterOnly
+is the honest "we're guessing on structural shape from 3 seed
+members" caveat — community-shader visual inspection would
+confirm/falsify. Undo path: DELETE the auto signature; the 3
+manual tags keep DECALS_WATER alive for known-correct shaders.
+
+The investigative workflow is now reproducible: navigate to a
+content context, snapshot the bound-set, find newly-active
+shaders by delta, tag, train, observe. No game restart in any of
+this. The whole bootstrap from "no DECALS_WATER" to "5 surfaces
+live with the new group capturing" took ~5 minutes of API
+interaction.
