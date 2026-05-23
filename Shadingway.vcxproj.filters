@@ -118,6 +118,9 @@
     <ClInclude Include="core\settings.h">
       <Filter>Header Files\core</Filter>
     </ClInclude>
+    <ClInclude Include="core\training_controller.h">
+      <Filter>Header Files\core</Filter>
+    </ClInclude>
     <ClInclude Include="core\worker_thread.h">
       <Filter>Header Files\core</Filter>
     </ClInclude>
@@ -286,6 +289,9 @@
       <Filter>Source Files\core</Filter>
     </ClCompile>
     <ClCompile Include="core\settings.cpp">
+      <Filter>Source Files\core</Filter>
+    </ClCompile>
+    <ClCompile Include="core\training_controller.cpp">
       <Filter>Source Files\core</Filter>
     </ClCompile>
     <ClCompile Include="core\worker_thread.cpp">

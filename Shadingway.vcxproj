@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <Project DefaultTargets="Build" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
   <PropertyGroup>
-    <Version>0.21.2.0</Version>
+    <Version>0.21.3.0</Version>
   </PropertyGroup>
   <PropertyGroup>
     <TargetName>shadingway</TargetName>
@@ -196,6 +196,7 @@
     <ClInclude Include="core\preset_info.h" />
     <ClInclude Include="core\safe_call.h" />
     <ClInclude Include="core\settings.h" />
+    <ClInclude Include="core\training_controller.h" />
     <ClInclude Include="core\worker_thread.h" />
     <ClInclude Include="extraction\constant_extraction.h" />
     <ClInclude Include="extraction\extraction_manager.h" />
@@ -263,6 +264,7 @@
     <ClCompile Include="core\preset_info.cpp" />
     <ClCompile Include="core\safe_call.cpp" />
     <ClCompile Include="core\settings.cpp" />
+    <ClCompile Include="core\training_controller.cpp" />
     <ClCompile Include="core\worker_thread.cpp" />
     <ClCompile Include="extraction\constant_extraction.cpp" />
     <ClCompile Include="extraction\extraction_manager.cpp" />

@@ -37,6 +37,7 @@
 #include "boot_sequencer.h"
 #include "discovery_cache.h"
 #include "rendering_steady.h"
+#include "training_controller.h"
 
 #include <algorithm>
 #include <set>
@@ -65,7 +66,7 @@ namespace shadingway::core
 
         // Mirrors <Version> in Shadingway.vcxproj. Surfaced via /build-info; bump
         // alongside the project version on each phase.
-        constexpr const char *kAddonVersion = "0.21.2.0";
+        constexpr const char *kAddonVersion = "0.21.3.0";
 
         // Compiler-stamped build timestamp. Lets clients verify "is this build what I
         // expect?" without trusting filesystem mtime. __DATE__/__TIME__ are populated
@@ -1367,6 +1368,55 @@ namespace shadingway::core
                  {
         training::training_session().reset();
         send_json(res, {{"state", training::state_name(training::SessionState::Idle)}}); });
+
+        // ── v0.22 Phase 3: unified training lifecycle endpoints ───────
+
+        // GET /api/v1/training/lifecycle
+        //   The full ADR 0001 lifecycle picture: per-aspect status board
+        //   (kind, target, achieved, threshold, live_hit_rate, armed,
+        //   warming_up, learn_source) plus aggregate lifecycle state.
+        svr.Get("/api/v1/training/lifecycle", [](const httplib::Request &, httplib::Response &res) {
+            const auto aspects = core::training_controller().snapshot_aspects();
+            nlohmann::json arr = nlohmann::json::array();
+            for (const auto &a : aspects) {
+                arr.push_back({
+                    {"kind",           core::aspect_kind_name(a.kind)},
+                    {"target",         a.target},
+                    {"achieved",       a.achieved},
+                    {"threshold",      a.threshold},
+                    {"live_hit_rate",  a.live_hit_rate},
+                    {"armed",          a.armed},
+                    {"warming_up",     a.warming_up},
+                    {"learn_source",   a.learn_source},
+                    {"last_observation_frame", a.last_observation_frame},
+                });
+            }
+            const auto life = core::training_controller().lifecycle();
+            send_json(res, {
+                {"lifecycle",          core::lifecycle_name(life)},
+                {"fraction_validated", core::training_controller().fraction_validated()},
+                {"aspect_count",       aspects.size()},
+                {"aspects",            arr},
+                {"trained_file_path",  core::training_controller().trained_file_path().string()},
+            });
+        });
+
+        // POST /api/v1/training/train
+        //   Runs a full training cycle: derives signatures, snapshots
+        //   every kind's current achievement, writes the unified
+        //   shadingway-trained.json file. Atomic; safe to repeat.
+        svr.Post("/api/v1/training/train", [](const httplib::Request &, httplib::Response &res) {
+            const auto r = core::training_controller().run_training_cycle();
+            send_json(res, {
+                {"ok", r.error.empty()},
+                {"aspects_recorded",     r.aspects_recorded},
+                {"signatures_derived",   r.signatures_derived},
+                {"signatures_installed", r.signatures_installed},
+                {"saved_to_path",        r.saved_to_path},
+                {"achieved_by_aspect",   r.achieved_by_aspect},
+                {"error",                r.error},
+            });
+        });
 
         // POST /api/v1/training/bundle  (body: optional {"path": "..."})
         svr.Post("/api/v1/training/bundle", [](const httplib::Request &req, httplib::Response &res)

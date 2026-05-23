@@ -25,6 +25,7 @@
 #include "core/ops_jobs.h"
 #include "core/safe_call.h"
 #include "core/settings.h"
+#include "core/training_controller.h"
 #include "ffxiv/seed_loader.h"
 #include "ffxiv/signature_registry.h"
 #include "ffxiv/target_detector.h"
@@ -302,6 +303,13 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD fdwReason, LPVOID /*lpReserved*/)
         // REST-targeted .fx uniforms (`< source = "mat_Proj" >`) to the
         // matching Shadingway-promoted constant.
         extraction::rest_alias_registry().initialize();
+
+        // v0.22 — Phase 3: initialize the unified TrainingController.
+        // Loads shadingway-trained.json if present (consolidated artifact),
+        // otherwise notes the legacy registries already loaded their own
+        // files and the next training cycle will produce the unified file.
+        // Lifecycle observability is exposed via /api/v1/training/lifecycle.
+        core::training_controller().initialize();
 
         // Register the one-shot operational Jobs (persist-dump, re-resolve,
         // fidelity-test, bundle-export, reload-effects). They live in the
