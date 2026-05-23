@@ -8,6 +8,7 @@
 #include "server.h"
 
 #include "../domain/classification_service.h"
+#include "../domain/publishing_service.h"
 #include "../domain/session.h"
 #include "../domain/shader.h"
 #include "../domain/surface.h"
@@ -227,6 +228,19 @@ void register_routes(httplib::Server& svr) {
         const auto s = infra::state_repository().find_surface(name);
         if (!s.has_value()) { send_error(res, 404, "no surface with that name"); return; }
         send_json(res, to_json(*s));
+    });
+
+    // ── Publishing ──
+    svr.Get("/api/v1/publishing", [](const httplib::Request&, httplib::Response& res) {
+        const auto stats = domain::publishing_service().stats();
+        const auto sess  = infra::state_repository().session();
+        send_json(res, {
+            {"publishing_mode",          domain::publishing_mode_name(sess.publishing_mode())},
+            {"surface_count",            stats.surface_count},
+            {"total_copies",             stats.total_copies},
+            {"total_bindings_published", stats.total_bindings_published},
+            {"runtime_attached",         stats.runtime_attached},
+        });
     });
 
     // ── Training ──

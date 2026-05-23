@@ -1,0 +1,124 @@
+// shadingway/src/domain/publishing_service.h
+//
+// Per ADR 0002: the service that captures engine-data from FFXIV's
+// render pipeline and binds the captured textures to ReShade so
+// community shaders can sample them as `texture x : NORMALS;` etc.
+//
+// Architecture: one Surface per published semantic (NORMALS,
+// MOTIONVECTORS, DECALS, ...) lives in the state_repository. Each
+// Surface carries its TextureSource (group + slot + kind) describing
+// which game shader's output we want to capture. The service:
+//
+//   1. on_init_device:      builds the semantic table; nothing else.
+//   2. on_init_runtime:     remembers the runtime handle.
+//   3. observe_draw:        on each classified pixel-shader draw, checks
+//                            which Surfaces target this group; copies the
+//                            relevant RT to the Surface's owned texture;
+//                            calls update_texture_bindings on first
+//                            successful copy.
+//   4. on_destroy_runtime:  drops the handle.
+//   5. on_destroy_device:   releases owned textures.
+//
+// Cooperative silence (per ADR 0002 §"Cooperative silence"): when
+// Session.publishing_mode == Cooperative, observe_draw skips the
+// update_texture_bindings call. Captures still run so the HTTP API
+// reflects what would be published.
+
+#pragma once
+
+#include "shader.h"
+#include "surface.h"
+
+#include <reshade.hpp>
+
+#include <atomic>
+#include <mutex>
+#include <string>
+#include <unordered_map>
+
+namespace shadingway::domain {
+
+class PublishingService {
+public:
+    // ── Lifecycle ────────────────────────────────────────────────────
+
+    // Build the semantic table + register Surfaces in the repository.
+    // Called once at addon load.
+    void initialize();
+
+    void on_init_device(reshade::api::device* dev);
+    void on_destroy_device(reshade::api::device* dev);
+    void on_init_runtime(reshade::api::effect_runtime* rt);
+    void on_destroy_runtime(reshade::api::effect_runtime* rt);
+
+    // ── Hot path ─────────────────────────────────────────────────────
+
+    // Called from reshade_bridge::on_draw for every draw that the
+    // ClassificationService can classify. `state` carries the
+    // currently-bound render targets (populated by
+    // bind_render_targets_and_depth_stencil event).
+    //
+    // No-ops cheaply when:
+    //   - publishing_mode == Disabled
+    //   - no Surface targets this group
+    //   - runtime not yet attached
+    void observe_draw(reshade::api::command_list* cmd_list,
+                      ShaderGroup current_group,
+                      const reshade::api::resource_view* render_targets,
+                      uint32_t render_target_count);
+
+    // ── Diagnostics ──────────────────────────────────────────────────
+
+    struct Stats {
+        std::size_t surface_count            = 0;
+        uint64_t    total_copies             = 0;
+        uint64_t    total_bindings_published = 0;
+        bool        runtime_attached         = false;
+    };
+    Stats stats() const;
+
+private:
+    // The semantic table: one entry per published Surface.
+    struct SemanticEntry {
+        std::string         name;             // "NORMALS", "MATERIAL", etc.
+        ShaderGroup         source_group;
+        int                 rt_index;          // for pixel-RT capture (-1 = not RT-based)
+        // (Compute/SRV path will be added later via additional fields.)
+    };
+
+    static std::vector<SemanticEntry> default_semantic_table();
+
+    // Owned-texture state per semantic. Allocated lazily on first
+    // successful capture; re-allocated when source shape changes.
+    struct OwnedTexture {
+        reshade::api::resource      texture     {0};
+        reshade::api::resource_view srv         {0};
+        reshade::api::resource_view srv_srgb    {0};
+        uint32_t                    src_width   = 0;
+        uint32_t                    src_height  = 0;
+        reshade::api::format        src_format  = reshade::api::format::unknown;
+        bool                        bound       = false; // update_texture_bindings called
+        uint64_t                    copy_count  = 0;
+        std::string                 last_error;
+    };
+
+    // Ensure owned-texture matches source shape; allocate/realloc as
+    // needed. Returns true on success. Caller holds mutex_.
+    bool ensure_owned_unlocked(OwnedTexture& owned,
+                                uint32_t width, uint32_t height,
+                                reshade::api::format format);
+    void release_owned_unlocked(OwnedTexture& owned);
+
+    mutable std::mutex                              mutex_;
+    std::atomic<reshade::api::device*>              device_  {nullptr};
+    std::atomic<reshade::api::effect_runtime*>      runtime_ {nullptr};
+
+    std::vector<SemanticEntry>                      table_;
+    std::unordered_map<std::string, OwnedTexture>   owned_;       // by semantic name
+    std::atomic<uint64_t>                           copies_total_      {0};
+    std::atomic<uint64_t>                           bindings_published_{0};
+};
+
+PublishingService& publishing_service();
+
+} // namespace shadingway::domain

@@ -15,6 +15,7 @@
 
 #include "api/server.h"
 #include "domain/classification_service.h"
+#include "domain/publishing_service.h"
 #include "domain/session.h"
 #include "infra/logging.h"
 #include "infra/reshade_bridge.h"
@@ -91,6 +92,10 @@ void on_addon_load() {
 
     wire_classification_service();
     detect_rest_set_publishing_mode();
+
+    // Build the semantic surface table + register Surfaces in the
+    // repository so the HTTP API can list them from day one.
+    shadingway::domain::publishing_service().initialize();
 
     shadingway::logging::info(
         "Shadingway: classification service seeded with " +

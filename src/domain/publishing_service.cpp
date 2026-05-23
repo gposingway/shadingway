@@ -1,0 +1,280 @@
+// shadingway/src/domain/publishing_service.cpp
+
+#include "pch.h"
+
+#include "publishing_service.h"
+
+#include "../infra/logging.h"
+#include "../infra/state_repository.h"
+#include "session.h"
+
+#include <reshade.hpp>
+
+namespace shadingway::domain {
+
+namespace {
+
+uint64_t fnv1a_hash_handle(uint64_t handle) {
+    uint64_t h = 0xcbf29ce484222325ULL;
+    for (int b = 0; b < 8; ++b) {
+        h ^= static_cast<uint8_t>((handle >> (b * 8)) & 0xff);
+        h *= 0x100000001b3ULL;
+    }
+    return h;
+}
+
+} // namespace
+
+// The semantic table — preserved from v0.22 with names + groups +
+// rt_index mapping. Tighter scope this rebuild: only pixel-RT capture
+// for now. MOTIONVECTORS (compute SRV) is deferred until we have a
+// per-cmd_list descriptor tracker.
+//
+// For groups where the SAME shader writes to multiple RTs (Normals +
+// Material both fire on the same pixel shader, at RT0 and RT1
+// respectively), we register one Surface per RT slot. The on_draw
+// handler observes each slot independently.
+std::vector<PublishingService::SemanticEntry>
+PublishingService::default_semantic_table() {
+    return {
+        {"NORMALS",                  ShaderGroup::Normals,                0},
+        {"MATERIAL",                 ShaderGroup::Normals,                1},
+        {"DECALS",                   ShaderGroup::DecalNormals,           0},
+        {"DECALS_WATER",             ShaderGroup::DecalNormalsWaterOnly,  0},
+        {"ALBEDO",                   ShaderGroup::DecalNormals,           2},
+        // MOTIONVECTORS — compute path; rt_index=-1 means "not RT-based".
+        // Capture path lands later.
+        {"MOTIONVECTORS",            ShaderGroup::MotionVectors,         -1},
+    };
+}
+
+// ─────────────────────────────────────────────────────────────────────
+// Lifecycle
+// ─────────────────────────────────────────────────────────────────────
+
+void PublishingService::initialize() {
+    table_ = default_semantic_table();
+    // Register each semantic as a Surface in the repository so the
+    // HTTP API can list them from day one.
+    for (const auto& e : table_) {
+        auto& surface = ::shadingway::infra::state_repository().upsert_surface(
+            e.name, SurfaceKind::Texture);
+        TextureSource src;
+        src.source_group = e.source_group;
+        src.slot         = e.rt_index;
+        src.slot_kind    = (e.rt_index >= 0)
+            ? TextureSource::SlotKind::RenderTarget
+            : TextureSource::SlotKind::ShaderResourceView;
+        surface.set_texture_source(src);
+    }
+}
+
+void PublishingService::on_init_device(reshade::api::device* dev) {
+    device_.store(dev, std::memory_order_release);
+    ::shadingway::logging::info("publishing: device attached");
+}
+
+void PublishingService::on_destroy_device(reshade::api::device* /*dev*/) {
+    std::lock_guard lock(mutex_);
+    for (auto& [_, owned] : owned_) release_owned_unlocked(owned);
+    owned_.clear();
+    device_.store(nullptr, std::memory_order_release);
+    ::shadingway::logging::info("publishing: device released");
+}
+
+void PublishingService::on_init_runtime(reshade::api::effect_runtime* rt) {
+    runtime_.store(rt, std::memory_order_release);
+    ::shadingway::logging::info("publishing: runtime attached");
+}
+
+void PublishingService::on_destroy_runtime(reshade::api::effect_runtime* /*rt*/) {
+    // Clear bindings on the runtime so it doesn't sample stale SRVs
+    // after we go.
+    auto* rt = runtime_.load(std::memory_order_acquire);
+    if (rt != nullptr) {
+        std::lock_guard lock(mutex_);
+        for (auto& [name, owned] : owned_) {
+            if (owned.bound) {
+                rt->update_texture_bindings(name.c_str(), {0}, {0});
+                owned.bound = false;
+            }
+        }
+    }
+    runtime_.store(nullptr, std::memory_order_release);
+    ::shadingway::logging::info("publishing: runtime released");
+}
+
+// ─────────────────────────────────────────────────────────────────────
+// Owned-texture lifecycle (caller holds mutex_)
+// ─────────────────────────────────────────────────────────────────────
+
+void PublishingService::release_owned_unlocked(OwnedTexture& owned) {
+    auto* dev = device_.load(std::memory_order_acquire);
+    if (dev == nullptr) {
+        owned = {};
+        return;
+    }
+    if (owned.srv.handle && owned.srv_srgb.handle &&
+        owned.srv.handle != owned.srv_srgb.handle) {
+        dev->destroy_resource_view(owned.srv_srgb);
+    }
+    if (owned.srv.handle)     dev->destroy_resource_view(owned.srv);
+    if (owned.texture.handle) dev->destroy_resource(owned.texture);
+    owned = {};
+}
+
+bool PublishingService::ensure_owned_unlocked(
+    OwnedTexture& owned,
+    uint32_t width, uint32_t height,
+    reshade::api::format format) {
+
+    auto* dev = device_.load(std::memory_order_acquire);
+    if (dev == nullptr) return false;
+
+    // Re-use if shape unchanged.
+    if (owned.texture.handle != 0 &&
+        owned.src_width  == width  &&
+        owned.src_height == height &&
+        owned.src_format == format) {
+        return true;
+    }
+
+    // Shape changed (or first allocation). Release the old resource.
+    if (owned.texture.handle != 0) {
+        release_owned_unlocked(owned);
+    }
+
+    // Allocate a new texture matching the source description.
+    reshade::api::resource_desc desc(
+        width, height, 1, 1, format, 1,
+        reshade::api::memory_heap::gpu_only,
+        reshade::api::resource_usage::shader_resource | reshade::api::resource_usage::copy_dest);
+
+    if (!dev->create_resource(desc,
+                              nullptr,
+                              reshade::api::resource_usage::shader_resource,
+                              &owned.texture)) {
+        owned.last_error = "create_resource failed";
+        owned.texture = {0};
+        return false;
+    }
+
+    // Default-typed SRV
+    reshade::api::resource_view_desc srv_desc(format);
+    if (!dev->create_resource_view(owned.texture,
+                                    reshade::api::resource_usage::shader_resource,
+                                    srv_desc,
+                                    &owned.srv)) {
+        owned.last_error = "create_resource_view (typed) failed";
+        dev->destroy_resource(owned.texture);
+        owned = {};
+        return false;
+    }
+
+    // sRGB-typed SRV (best-effort; fall back to the linear one if the
+    // format has no sRGB variant).
+    reshade::api::resource_view_desc srgb_desc(format);
+    if (!dev->create_resource_view(owned.texture,
+                                    reshade::api::resource_usage::shader_resource,
+                                    srgb_desc,
+                                    &owned.srv_srgb)) {
+        owned.srv_srgb = owned.srv; // alias to the typed view
+    }
+
+    owned.src_width  = width;
+    owned.src_height = height;
+    owned.src_format = format;
+    owned.bound      = false;
+    owned.last_error.clear();
+    return true;
+}
+
+// ─────────────────────────────────────────────────────────────────────
+// Per-draw observation
+// ─────────────────────────────────────────────────────────────────────
+
+void PublishingService::observe_draw(reshade::api::command_list* cmd_list,
+                                      ShaderGroup current_group,
+                                      const reshade::api::resource_view* render_targets,
+                                      uint32_t render_target_count) {
+    if (cmd_list == nullptr || render_target_count == 0) return;
+    auto* dev = device_.load(std::memory_order_acquire);
+    if (dev == nullptr) return;
+
+    const auto session = ::shadingway::infra::state_repository().session();
+    if (session.publishing_mode() == PublishingMode::Disabled) return;
+
+    // Locate entries whose group matches and rt_index is in range.
+    for (const auto& e : table_) {
+        if (e.source_group != current_group) continue;
+        if (e.rt_index < 0) continue; // skip compute-path entries
+        if (static_cast<uint32_t>(e.rt_index) >= render_target_count) continue;
+
+        const auto rtv = render_targets[e.rt_index];
+        if (rtv.handle == 0) continue;
+        const auto src_res = dev->get_resource_from_view(rtv);
+        if (src_res.handle == 0) continue;
+
+        const auto src_desc = dev->get_resource_desc(src_res);
+        if (src_desc.type != reshade::api::resource_type::texture_2d) continue;
+
+        // Allocate/match owned texture under mutex_.
+        std::lock_guard lock(mutex_);
+        auto& owned = owned_[e.name];
+        if (!ensure_owned_unlocked(owned,
+                                    src_desc.texture.width,
+                                    src_desc.texture.height,
+                                    src_desc.texture.format)) {
+            continue;
+        }
+
+        // Copy the source RT into our owned texture.
+        cmd_list->copy_resource(src_res, owned.texture);
+        ++owned.copy_count;
+        copies_total_.fetch_add(1, std::memory_order_relaxed);
+
+        // Update the Surface aggregate's capture/publication state.
+        const uint64_t frame = session.frame_index();
+        const uint64_t hashed_handle = fnv1a_hash_handle(owned.texture.handle);
+        ::shadingway::infra::state_repository().mutate_surface(e.name,
+            [frame, hashed_handle](Surface& s) {
+                s.note_capture(frame);
+                s.set_bound(hashed_handle, frame);
+            });
+
+        // Publishing gate: skip the bind call when REST owns the surface.
+        if (session.publishing_mode() == PublishingMode::Cooperative) continue;
+
+        // First-bind: tell ReShade about our SRV under the semantic name.
+        if (!owned.bound) {
+            auto* rt = runtime_.load(std::memory_order_acquire);
+            if (rt != nullptr) {
+                rt->update_texture_bindings(e.name.c_str(), owned.srv, owned.srv_srgb);
+                owned.bound = true;
+                bindings_published_.fetch_add(1, std::memory_order_relaxed);
+                ::shadingway::logging::info(
+                    std::string("publishing: bound '") + e.name + "' to ReShade");
+            }
+        }
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────
+// Stats
+// ─────────────────────────────────────────────────────────────────────
+
+PublishingService::Stats PublishingService::stats() const {
+    Stats s;
+    s.surface_count            = table_.size();
+    s.total_copies             = copies_total_.load(std::memory_order_acquire);
+    s.total_bindings_published = bindings_published_.load(std::memory_order_acquire);
+    s.runtime_attached         = runtime_.load(std::memory_order_acquire) != nullptr;
+    return s;
+}
+
+PublishingService& publishing_service() {
+    static PublishingService instance;
+    return instance;
+}
+
+} // namespace shadingway::domain

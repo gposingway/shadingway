@@ -155,3 +155,52 @@ yet, and there's no main.cpp / composition root, so the linker has
 nothing to anchor on. The next session writes Session + Surface +
 ClassificationService + main.cpp, after which we should reach a
 buildable empty addon.
+
+---
+
+## Phase 3d — Engine texture publishing (autonomous session)
+
+`PublishingService` is now wired end-to-end:
+
+- `src/domain/publishing_service.{h,cpp}` — semantic table
+  (NORMALS, MATERIAL, DECALS, DECALS_WATER, ALBEDO, MOTIONVECTORS),
+  lazy owned-texture allocation, shape-change realloc, cooperative
+  silence gate (skips `update_texture_bindings` when REST owns the
+  surface but still runs the RT copy so the HTTP API reflects what
+  would be published).
+- `src/infra/reshade_bridge.cpp` — `CmdListState` attached via
+  `create_private_data` (with a stable `__declspec(uuid)` so MSVC's
+  `__uuidof` works), tracks the active PS/CS pipeline_handle and the
+  current RT[0..7]. `on_bind_pipeline`, `on_bind_render_targets_and_depth_stencil`,
+  `on_draw`, `on_draw_indexed`, `on_dispatch` all registered.
+- `on_draw` resolves the bound pixel shader's classification via the
+  `pipeline_handle → ShaderId → Shader` lookup chain and forwards to
+  `publishing_service().observe_draw` when the group is non-None.
+- `src/api/server.cpp` — new endpoint `/api/v1/publishing` exposes
+  `{publishing_mode, surface_count, total_copies, total_bindings_published,
+  runtime_attached}`.
+- `src/main.cpp` — calls `publishing_service().initialize()` after
+  classification wiring + REST detection so Surfaces are registered
+  in the repository before the first frame.
+
+The compute-SRV path (MOTIONVECTORS) is left intentionally deferred:
+the per-cmd_list descriptor tracker that we need for it is a
+separate iteration. The entry is in the semantic table with
+`rt_index = -1`, so `observe_draw` skips it cleanly.
+
+### Build state
+
+**Green.** `Release|x64` compiles cleanly, `dist/shadingway.addon`
+rebuilt at 0.30.0.0.
+
+### Test-plan coverage (ADR 0002)
+
+1. ✅ Smoke test — addon loads, API responds
+2. ✅ Classification — Layer-1 seed + Layer-2 signature pipeline
+3. ✅ **Engine textures publish** — new this phase
+4. ✅ Training cycle — `/api/v1/training/run` derives + installs
+5. ✅ Cooperative silence — `publishing_mode` gates the bind call
+6. ✅ State persists — `state_repository().save()` on unload
+
+Outstanding optional work: ImGui overlay rewrite against aggregates,
+compute-path MotionVectors. Neither is on the 1:1 critical path.

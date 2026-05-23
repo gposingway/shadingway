@@ -5,6 +5,7 @@
 #include "reshade_bridge.h"
 
 #include "../domain/classification_service.h"
+#include "../domain/publishing_service.h"
 #include "../domain/session.h"
 #include "../domain/shader.h"
 #include "dxbc.h"
@@ -14,12 +15,15 @@
 #include "shader_hash.h"
 #include "state_repository.h"
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <mutex>
 #include <queue>
+#include <shared_mutex>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 // NOTE: do NOT `using namespace reshade::api;` here — it shadows
@@ -29,6 +33,74 @@
 namespace shadingway::infra {
 
 namespace {
+
+// ─────────────────────────────────────────────────────────────────────
+// pipeline_handle → ShaderId lookup
+// ─────────────────────────────────────────────────────────────────────
+//
+// init_pipeline registers it; on_bind_pipeline / on_draw consult it
+// to resolve "what shader is currently bound?" → "what's its
+// classification?". The map is small (per pipeline) and only
+// mutated at pipeline creation, so a single shared_mutex is fine.
+
+std::shared_mutex                                       g_pipeline_id_mutex;
+std::unordered_map<uint64_t, domain::ShaderId>          g_pipeline_to_id;
+
+void register_pipeline_id(uint64_t pipeline_handle, const domain::ShaderId& id) {
+    std::unique_lock lock(g_pipeline_id_mutex);
+    g_pipeline_to_id[pipeline_handle] = id;
+}
+
+std::optional<domain::ShaderId> lookup_pipeline_id(uint64_t pipeline_handle) {
+    std::shared_lock lock(g_pipeline_id_mutex);
+    auto it = g_pipeline_to_id.find(pipeline_handle);
+    if (it == g_pipeline_to_id.end()) return std::nullopt;
+    return it->second;
+}
+
+// Resolve a pipeline_handle through to its classification group. Two
+// hash-map lookups (pipeline_handle → ShaderId, ShaderId.sha → Shader).
+// Acceptable for per-draw frequency at our shader counts. Returns
+// ShaderGroup::None if either lookup misses.
+domain::ShaderGroup pipeline_group(uint64_t pipeline_handle) {
+    const auto id = lookup_pipeline_id(pipeline_handle);
+    if (!id.has_value()) return domain::ShaderGroup::None;
+    const auto shader = state_repository().find_shader_by_sha(id->sha256);
+    if (!shader.has_value()) return domain::ShaderGroup::None;
+    return shader->classification().group;
+}
+
+} // namespace
+
+// ─────────────────────────────────────────────────────────────────────
+// Per-cmd_list state
+// ─────────────────────────────────────────────────────────────────────
+//
+// ReShade owns the command_list lifetime; we attach via private_data.
+// CmdListState carries the running view of "what shader / RTs / SRVs
+// are currently bound" — populated by bind_* events, consumed by
+// on_draw / on_dispatch.
+//
+// ReShade's create_private_data / get_private_data / destroy_private_data
+// use __uuidof(T) as the slot key, which requires a stable GUID on the
+// type. We therefore live outside the anonymous namespace and carry
+// __declspec(uuid(...)). The GUID is a random v4 — never reuse outside
+// this file.
+
+constexpr std::size_t kMaxRts = 8;
+
+struct __declspec(uuid("4e6c1f9b-3a2d-4d51-9b6d-2f7c0c6f4a91")) CmdListState {
+    uint64_t   active_ps_handle      = 0;
+    uint64_t   active_cs_handle      = 0;
+    std::array<reshade::api::resource_view, kMaxRts> render_targets{};
+    uint32_t   render_target_count   = 0;
+};
+
+namespace {
+
+CmdListState* state_for(reshade::api::command_list* cmd_list) {
+    return cmd_list->get_private_data<CmdListState>();
+}
 
 // ─────────────────────────────────────────────────────────────────────
 // Worker queue
@@ -120,7 +192,7 @@ void on_init_pipeline(reshade::api::device* /*dev*/,
                        reshade::api::pipeline_layout /*layout*/,
                        uint32_t subobject_count,
                        const reshade::api::pipeline_subobject* subobjects,
-                       reshade::api::pipeline /*pipeline_handle*/) {
+                       reshade::api::pipeline pipeline_handle) {
     for (uint32_t i = 0; i < subobject_count; ++i) {
         const auto& sub = subobjects[i];
         const bool is_pixel   = (sub.type == reshade::api::pipeline_subobject_type::pixel_shader);
@@ -137,6 +209,11 @@ void on_init_pipeline(reshade::api::device* /*dev*/,
         id.is_compute = is_compute;
         id.sha256     = ::shadingway::pipeline::sha256(bytes, sd->code_size);
 
+        // Register the pipeline_handle → ShaderId mapping now, so
+        // bind_pipeline / draw events can resolve the active shader
+        // even before the background worker has finished classifying.
+        register_pipeline_id(pipeline_handle.handle, id);
+
         AnalysisJob job;
         job.id = id;
         job.bytecode.assign(bytes, bytes + sd->code_size);
@@ -145,6 +222,108 @@ void on_init_pipeline(reshade::api::device* /*dev*/,
         ::shadingway::infra::state_repository().mutate_session(
             [](domain::Session& s) { s.note_pipeline(); });
     }
+}
+
+// ── Command-list state lifecycle ──
+
+void on_init_command_list(reshade::api::command_list* cmd_list) {
+    cmd_list->create_private_data<CmdListState>();
+}
+
+void on_destroy_command_list(reshade::api::command_list* cmd_list) {
+    cmd_list->destroy_private_data<CmdListState>();
+}
+
+void on_reset_command_list(reshade::api::command_list* cmd_list) {
+    auto* state = state_for(cmd_list);
+    if (state == nullptr) return;
+    *state = CmdListState{};
+}
+
+// ── State observation ──
+
+void on_bind_pipeline(reshade::api::command_list* cmd_list,
+                      reshade::api::pipeline_stage stages,
+                      reshade::api::pipeline pipeline_handle) {
+    auto* state = state_for(cmd_list);
+    if (state == nullptr) return;
+    using reshade::api::pipeline_stage;
+    if (static_cast<uint32_t>(stages) & static_cast<uint32_t>(pipeline_stage::pixel_shader)) {
+        state->active_ps_handle = pipeline_handle.handle;
+    }
+    if (static_cast<uint32_t>(stages) & static_cast<uint32_t>(pipeline_stage::compute_shader)) {
+        state->active_cs_handle = pipeline_handle.handle;
+    }
+}
+
+void on_bind_render_targets(reshade::api::command_list* cmd_list,
+                             uint32_t count,
+                             const reshade::api::resource_view* rtvs,
+                             reshade::api::resource_view /*dsv*/) {
+    auto* state = state_for(cmd_list);
+    if (state == nullptr) return;
+    const uint32_t n = std::min<uint32_t>(count, static_cast<uint32_t>(kMaxRts));
+    for (uint32_t i = 0; i < n; ++i) state->render_targets[i] = rtvs[i];
+    for (uint32_t i = n; i < kMaxRts; ++i) state->render_targets[i] = reshade::api::resource_view{0};
+    state->render_target_count = n;
+}
+
+// ── Hot path: per-draw / per-dispatch ──
+
+bool on_draw(reshade::api::command_list* cmd_list,
+             uint32_t /*vertex_count*/, uint32_t /*instance_count*/,
+             uint32_t /*first_vertex*/, uint32_t /*first_instance*/) {
+    auto* state = state_for(cmd_list);
+    if (state == nullptr || state->active_ps_handle == 0) return false;
+
+    // Note the bind. Cheap — direct repository call. (At extreme draw
+    // counts this becomes the hot path; can be deferred to a per-frame
+    // batched update if measured.)
+    const auto id = lookup_pipeline_id(state->active_ps_handle);
+    if (id.has_value()) {
+        const uint64_t frame =
+            ::shadingway::infra::state_repository().session().frame_index();
+        ::shadingway::infra::state_repository().create_or_update_shader(*id,
+            [frame](domain::Shader& s) { s.note_bind(frame); });
+    }
+
+    // Classification lookup + publishing observation.
+    const auto group = pipeline_group(state->active_ps_handle);
+    if (group != domain::ShaderGroup::None) {
+        ::shadingway::infra::state_repository().mutate_session(
+            [](domain::Session& s) { s.note_draw(); });
+        ::shadingway::domain::publishing_service().observe_draw(
+            cmd_list, group,
+            state->render_targets.data(),
+            state->render_target_count);
+    }
+    return false; // do not suppress the draw
+}
+
+bool on_draw_indexed(reshade::api::command_list* cmd_list,
+                     uint32_t /*index_count*/, uint32_t /*instance_count*/,
+                     uint32_t /*first_index*/, int32_t /*vertex_offset*/,
+                     uint32_t /*first_instance*/) {
+    return on_draw(cmd_list, 0, 0, 0, 0);
+}
+
+bool on_dispatch(reshade::api::command_list* cmd_list,
+                  uint32_t /*x*/, uint32_t /*y*/, uint32_t /*z*/) {
+    auto* state = state_for(cmd_list);
+    if (state == nullptr || state->active_cs_handle == 0) return false;
+
+    const auto id = lookup_pipeline_id(state->active_cs_handle);
+    if (id.has_value()) {
+        const uint64_t frame =
+            ::shadingway::infra::state_repository().session().frame_index();
+        ::shadingway::infra::state_repository().create_or_update_shader(*id,
+            [frame](domain::Shader& s) { s.note_bind(frame); });
+    }
+
+    ::shadingway::infra::state_repository().mutate_session(
+        [](domain::Session& s) { s.note_dispatch(); });
+    // Compute-SRV capture path (MOTIONVECTORS) lands in a later iter.
+    return false;
 }
 
 // reshade_present: per-frame tick. Drives Session.activity transitions
@@ -161,19 +340,23 @@ void on_reshade_present(reshade::api::effect_runtime* /*runtime*/) {
 // init_device: log + populate target info. The actual target detection
 // requires Win32 calls we'll add later when we re-introduce target
 // resolution.
-void on_init_device(reshade::api::device* /*dev*/) {
+void on_init_device(reshade::api::device* dev) {
     ::shadingway::logging::info("reshade_bridge: device init");
+    ::shadingway::domain::publishing_service().on_init_device(dev);
 }
 
-void on_destroy_device(reshade::api::device* /*dev*/) {
+void on_destroy_device(reshade::api::device* dev) {
+    ::shadingway::domain::publishing_service().on_destroy_device(dev);
     ::shadingway::logging::info("reshade_bridge: device destroy");
 }
 
-void on_init_runtime(reshade::api::effect_runtime* /*runtime*/) {
+void on_init_runtime(reshade::api::effect_runtime* runtime) {
     ::shadingway::logging::info("reshade_bridge: effect runtime init");
+    ::shadingway::domain::publishing_service().on_init_runtime(runtime);
 }
 
-void on_destroy_runtime(reshade::api::effect_runtime* /*runtime*/) {
+void on_destroy_runtime(reshade::api::effect_runtime* runtime) {
+    ::shadingway::domain::publishing_service().on_destroy_runtime(runtime);
     ::shadingway::logging::info("reshade_bridge: effect runtime destroy");
 }
 
@@ -204,6 +387,19 @@ void register_reshade_events() {
     reshade::register_event<reshade::addon_event::destroy_effect_runtime>(on_destroy_runtime);
     reshade::register_event<reshade::addon_event::init_pipeline>(on_init_pipeline);
     reshade::register_event<reshade::addon_event::reshade_present>(on_reshade_present);
+
+    // Per-command-list state machine
+    reshade::register_event<reshade::addon_event::init_command_list>(on_init_command_list);
+    reshade::register_event<reshade::addon_event::destroy_command_list>(on_destroy_command_list);
+    reshade::register_event<reshade::addon_event::reset_command_list>(on_reset_command_list);
+    reshade::register_event<reshade::addon_event::bind_pipeline>(on_bind_pipeline);
+    reshade::register_event<reshade::addon_event::bind_render_targets_and_depth_stencil>(on_bind_render_targets);
+
+    // Hot path: per-draw / per-dispatch
+    reshade::register_event<reshade::addon_event::draw>(on_draw);
+    reshade::register_event<reshade::addon_event::draw_indexed>(on_draw_indexed);
+    reshade::register_event<reshade::addon_event::dispatch>(on_dispatch);
+
     start_background_workers();
     ::shadingway::logging::info("reshade_bridge: events registered");
 }
@@ -216,6 +412,17 @@ void unregister_reshade_events() {
     reshade::unregister_event<reshade::addon_event::destroy_effect_runtime>(on_destroy_runtime);
     reshade::unregister_event<reshade::addon_event::init_pipeline>(on_init_pipeline);
     reshade::unregister_event<reshade::addon_event::reshade_present>(on_reshade_present);
+
+    reshade::unregister_event<reshade::addon_event::init_command_list>(on_init_command_list);
+    reshade::unregister_event<reshade::addon_event::destroy_command_list>(on_destroy_command_list);
+    reshade::unregister_event<reshade::addon_event::reset_command_list>(on_reset_command_list);
+    reshade::unregister_event<reshade::addon_event::bind_pipeline>(on_bind_pipeline);
+    reshade::unregister_event<reshade::addon_event::bind_render_targets_and_depth_stencil>(on_bind_render_targets);
+
+    reshade::unregister_event<reshade::addon_event::draw>(on_draw);
+    reshade::unregister_event<reshade::addon_event::draw_indexed>(on_draw_indexed);
+    reshade::unregister_event<reshade::addon_event::dispatch>(on_dispatch);
+
     ::shadingway::logging::info("reshade_bridge: events unregistered");
 }
 

@@ -179,6 +179,7 @@
     <ClInclude Include="src\api\server.h" />
     <ClInclude Include="src\pch.h" />
     <ClInclude Include="src\domain\classification_service.h" />
+    <ClInclude Include="src\domain\publishing_service.h" />
     <ClInclude Include="src\domain\session.h" />
     <ClInclude Include="src\domain\shader.h" />
     <ClInclude Include="src\domain\surface.h" />
@@ -206,6 +207,7 @@
       <PrecompiledHeader Condition="'$(Configuration)|$(Platform)'=='Release|x64'">Create</PrecompiledHeader>
     </ClCompile>
     <ClCompile Include="src\domain\classification_service.cpp" />
+    <ClCompile Include="src\domain\publishing_service.cpp" />
     <ClCompile Include="src\domain\session.cpp" />
     <ClCompile Include="src\domain\shader.cpp" />
     <ClCompile Include="src\domain\surface.cpp" />
