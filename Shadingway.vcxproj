@@ -196,6 +196,7 @@
     <ClInclude Include="src\infra\state_repository.h" />
     <ClInclude Include="src\ui\icon_atlas.h" />
     <ClInclude Include="src\ui\icons_data.h" />
+    <ClInclude Include="src\ui\overlay.h" />
   </ItemGroup>
   <ItemGroup>
     <ClCompile Include="src\main.cpp" />
@@ -223,6 +224,7 @@
     <ClCompile Include="src\infra\signature_synthesizer.cpp" />
     <ClCompile Include="src\infra\state_repository.cpp" />
     <ClCompile Include="src\ui\icon_atlas.cpp" />
+    <ClCompile Include="src\ui\overlay.cpp" />
   </ItemGroup>
   <ItemGroup>
     <None Include="vcpkg.json" />

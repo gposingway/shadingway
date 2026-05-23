@@ -22,6 +22,7 @@
 #include "infra/rest.h"
 #include "infra/signature_evaluator.h"
 #include "infra/state_repository.h"
+#include "ui/overlay.h"
 
 #include <Windows.h>
 
@@ -109,6 +110,9 @@ void on_addon_load() {
     // workers as a side effect of registration.
     shadingway::infra::register_reshade_events();
 
+    // In-game overlay (minimal — session + counters + publishing).
+    shadingway::ui::register_overlay();
+
     // Start the HTTP introspection / control server (loopback).
     shadingway::api::start();
 }
@@ -116,6 +120,7 @@ void on_addon_load() {
 void on_addon_unload() {
     shadingway::logging::info("Shadingway: saving state and unloading");
     shadingway::api::stop();
+    shadingway::ui::unregister_overlay();
     shadingway::infra::unregister_reshade_events();
     shadingway::infra::state_repository().save();
 }
