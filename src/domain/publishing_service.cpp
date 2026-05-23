@@ -37,20 +37,26 @@ uint64_t fnv1a_hash_handle(uint64_t handle) {
 // handler observes each slot independently.
 std::vector<PublishingService::SemanticEntry>
 PublishingService::default_semantic_table() {
+    using F = reshade::api::format;
+    // Formats per v0.22's research doc + live observation on FFXIV 7.5:
+    //   The canonical Normals / DecalNormals 5-RT MRT pass writes
+    //   (0, BGRA8, 3840x2160) (1, BGRA8) (2, BGRA8) (3, RGBA16F) (4, BGRA8).
+    //   MotionVectors compute writes RG16F to its UAV.
+    //
+    // Specifying these here is what stops an over-permissive Layer-2
+    // signature from locking NORMALS to whichever RGBA16F-RT0 draw
+    // happens to fire first (e.g. a depth-prepass-shaped pass).
     return {
-        // {name, group, rt_index, cs_uav_slot}
-        {"NORMALS",                  ShaderGroup::Normals,                0, -1},
-        {"MATERIAL",                 ShaderGroup::Normals,                1, -1},
-        {"DECALS",                   ShaderGroup::DecalNormals,           0, -1},
-        {"DECALS_WATER",             ShaderGroup::DecalNormalsWaterOnly,  0, -1},
-        {"ALBEDO",                   ShaderGroup::DecalNormals,           2, -1},
-        // MOTIONVECTORS — compute path. Initial guess: UAV slot 0 in
-        // the compute stage. v0.22's notes said the MV compute writes
-        // its RG16F output to root_param=3 slot=0 (DX12 terms); on DX11
-        // the slot mapping comes through push_descriptors and may be 0
-        // or another value. The on_dispatch handler logs the full UAV
-        // slot map on first MotionVectors hit so we can adjust.
-        {"MOTIONVECTORS",            ShaderGroup::MotionVectors,         -1, 0},
+        // {name, group, rt_index, cs_uav_slot, preferred_format}
+        {"NORMALS",       ShaderGroup::Normals,                0, -1, F::b8g8r8a8_unorm},
+        {"MATERIAL",      ShaderGroup::Normals,                1, -1, F::b8g8r8a8_unorm},
+        {"DECALS",        ShaderGroup::DecalNormals,           0, -1, F::b8g8r8a8_unorm},
+        {"DECALS_WATER",  ShaderGroup::DecalNormalsWaterOnly,  0, -1, F::b8g8r8a8_unorm},
+        {"ALBEDO",        ShaderGroup::DecalNormals,           2, -1, F::b8g8r8a8_unorm},
+        // MOTIONVECTORS — compute path. UAV slot 0 confirmed via the
+        // first-dispatch diagnostic in v0.30.14. Format observed live
+        // is R16G16_FLOAT.
+        {"MOTIONVECTORS", ShaderGroup::MotionVectors,         -1,  0, F::r16g16_float},
     };
 }
 
@@ -261,6 +267,17 @@ void PublishingService::observe_draw(reshade::api::command_list* cmd_list,
         const auto src_desc = dev->get_resource_desc(src_res);
         if (src_desc.type != reshade::api::resource_type::texture_2d) continue;
 
+        // Format predicate. When a semantic entry pins a preferred
+        // DXGI format, draws with any other format are filtered here
+        // — before the size gate, before the shape lock. Stops the
+        // first-format-wins lock from picking up a non-canonical
+        // pass that happens to fire first.
+        if (e.preferred_format != reshade::api::format::unknown &&
+            src_desc.texture.format != e.preferred_format) {
+            skipped_shape_mismatch_.fetch_add(1, std::memory_order_relaxed);
+            continue;
+        }
+
         // Backbuffer-resolution gate. FFXIV's "Normals group" also fires
         // on shadow maps, reflections, and downscaled passes; without
         // this gate those would constantly realloc our owned texture
@@ -377,6 +394,13 @@ void PublishingService::observe_dispatch(reshade::api::command_list* cmd_list,
         const auto src_desc = dev->get_resource_desc(src_res);
         if (src_desc.type != reshade::api::resource_type::texture_2d) continue;
 
+        // Format predicate (same logic as the pixel-RT path).
+        if (e.preferred_format != reshade::api::format::unknown &&
+            src_desc.texture.format != e.preferred_format) {
+            skipped_shape_mismatch_.fetch_add(1, std::memory_order_relaxed);
+            continue;
+        }
+
         std::lock_guard lock(mutex_);
         auto& owned = owned_[e.name];
         if (!ensure_owned_unlocked(owned,
@@ -384,6 +408,7 @@ void PublishingService::observe_dispatch(reshade::api::command_list* cmd_list,
                                     src_desc.texture.height,
                                     src_desc.texture.format)) {
             skipped_shape_mismatch_.fetch_add(1, std::memory_order_relaxed);
+            ++owned.skipped_shape_mismatch;
             continue;
         }
 

@@ -150,11 +150,21 @@ private:
     // Each entry has exactly one source: either a pixel-shader render
     // target slot (`rt_index >= 0`) OR a compute-shader UAV slot
     // (`cs_uav_slot >= 0`). The other field stays at -1.
+    //
+    // `preferred_format` filters by DXGI format BEFORE the shape lock:
+    // if set (!= format::unknown), observe_draw/observe_dispatch skips
+    // any source RT/UAV whose format doesn't match. Without this, an
+    // over-permissive Layer-2 signature could lock the owned texture
+    // to a non-canonical format on its first hit — exactly what
+    // happened to NORMALS in v0.30.16 when a depth-prepass-style
+    // RGBA16F draw landed first instead of the canonical BGRA8
+    // G-buffer write. The lock then rejected every "real" draw.
     struct SemanticEntry {
-        std::string         name;             // "NORMALS", "MATERIAL", etc.
-        ShaderGroup         source_group;
-        int                 rt_index;          // pixel-RT capture (-1 = N/A)
-        int                 cs_uav_slot;       // compute-UAV capture (-1 = N/A)
+        std::string             name;             // "NORMALS", "MATERIAL", etc.
+        ShaderGroup             source_group;
+        int                     rt_index;          // pixel-RT capture (-1 = N/A)
+        int                     cs_uav_slot;       // compute-UAV capture (-1 = N/A)
+        reshade::api::format    preferred_format = reshade::api::format::unknown;
     };
 
     static std::vector<SemanticEntry> default_semantic_table();
