@@ -12,7 +12,10 @@
 #include "../domain/session.h"
 #include "../domain/shader.h"
 #include "../domain/surface.h"
+#include "../infra/dxbc.h"
+#include "../infra/dxbc_rdef.h"
 #include "../infra/logging.h"
+#include "../infra/rest.h"
 #include "../infra/sha256.h"
 #include "../infra/signature_evaluator.h"
 #include "../infra/signature_synthesizer.h"
@@ -21,6 +24,7 @@
 #include <httplib.h>
 #include <nlohmann/json.hpp>
 
+#include <array>
 #include <atomic>
 #include <memory>
 #include <thread>
@@ -66,6 +70,52 @@ nlohmann::json to_json(const domain::ObservationStats& o) {
     };
 }
 
+nlohmann::json to_json(const ::shadingway::pipeline::DxbcSignatureElement& e) {
+    return {
+        {"semantic_name",    e.semantic_name},
+        {"semantic_index",   e.semantic_index},
+        {"register_index",   e.register_index},
+        {"component_mask",   e.component_mask},
+        {"component_type",   ::shadingway::pipeline::component_type_name(e.component_type)},
+        {"system_value",     e.system_value},
+    };
+}
+
+nlohmann::json to_json(const ::shadingway::pipeline::CbVariable& v) {
+    return {
+        {"name",          v.name},
+        {"offset_bytes",  v.start_offset_bytes},
+        {"size_bytes",    v.size_bytes},
+        {"class",         ::shadingway::pipeline::cb_var_class_name(v.var_class)},
+        {"base_type",     ::shadingway::pipeline::cb_var_base_name(v.base_type)},
+        {"rows",          v.rows},
+        {"columns",       v.columns},
+        {"element_count", v.element_count},
+    };
+}
+
+nlohmann::json to_json(const ::shadingway::pipeline::CbDescriptor& cb) {
+    nlohmann::json vars = nlohmann::json::array();
+    for (const auto& v : cb.variables) vars.push_back(to_json(v));
+    return {
+        {"name",       cb.name},
+        {"bind_point", cb.bind_point},
+        {"size_bytes", cb.size_bytes},
+        {"variables",  vars},
+    };
+}
+
+nlohmann::json to_json(const ::shadingway::pipeline::ParsedRdef& r) {
+    nlohmann::json cbs = nlohmann::json::array();
+    for (const auto& cb : r.constant_buffers) cbs.push_back(to_json(cb));
+    return {
+        {"valid",            r.valid},
+        {"major_version",    r.major_version},
+        {"minor_version",    r.minor_version},
+        {"constant_buffers", cbs},
+    };
+}
+
 nlohmann::json to_json(const domain::DxbcFeatures& f) {
     return {
         {"valid",         f.valid},
@@ -73,6 +123,91 @@ nlohmann::json to_json(const domain::DxbcFeatures& f) {
         {"input_count",   f.inputs.size()},
         {"output_count",  f.outputs.size()},
         {"has_rdef",      f.rdef.has_value()},
+    };
+}
+
+// Detailed view: includes the per-element signature arrays + full RDEF.
+// Used by /api/v1/shaders/{sha} (single-shader endpoint only). The list
+// endpoint stays terse via to_json().
+nlohmann::json to_json_detailed(const domain::DxbcFeatures& f) {
+    nlohmann::json inputs  = nlohmann::json::array();
+    nlohmann::json outputs = nlohmann::json::array();
+    for (const auto& e : f.inputs)  inputs.push_back(to_json(e));
+    for (const auto& e : f.outputs) outputs.push_back(to_json(e));
+    nlohmann::json doc = {
+        {"valid",         f.valid},
+        {"bytecode_size", f.bytecode_size},
+        {"inputs",        inputs},
+        {"outputs",       outputs},
+    };
+    if (f.rdef.has_value()) doc["rdef"] = to_json(*f.rdef);
+    return doc;
+}
+
+nlohmann::json to_json(const infra::OutputPredicate& p) {
+    return {
+        {"semantic_name",   p.semantic_name},
+        {"register_index",  p.register_index},
+        {"component_mask",  p.component_mask},
+        {"component_type",  ::shadingway::pipeline::component_type_name(p.component_type)},
+        {"label",           p.label},
+    };
+}
+
+nlohmann::json to_json(const infra::InputPredicate& p) {
+    return {
+        {"semantic_name",  p.semantic_name},
+        {"register_index", p.register_index},
+        {"label",          p.label},
+    };
+}
+
+const char* shader_type_req_name(infra::ShaderTypeRequirement r) {
+    switch (r) {
+        case infra::ShaderTypeRequirement::Any:     return "any";
+        case infra::ShaderTypeRequirement::Pixel:   return "pixel";
+        case infra::ShaderTypeRequirement::Compute: return "compute";
+    }
+    return "unknown";
+}
+
+nlohmann::json to_json(const infra::GroupSignature& sig) {
+    nlohmann::json req_outputs = nlohmann::json::array();
+    nlohmann::json req_inputs  = nlohmann::json::array();
+    for (const auto& p : sig.required_outputs) req_outputs.push_back(to_json(p));
+    for (const auto& p : sig.required_inputs)  req_inputs.push_back(to_json(p));
+
+    nlohmann::json doc = {
+        {"name",        sig.name},
+        {"group",       domain::group_name(sig.group)},
+        {"rationale",   sig.rationale},
+        {"shader_type", shader_type_req_name(sig.shader_type)},
+        {"confidence",  sig.confidence},
+        {"required_outputs", req_outputs},
+        {"required_inputs",  req_inputs},
+        {"min_bytecode_size", sig.min_bytecode_size},
+        {"max_bytecode_size", sig.max_bytecode_size},
+    };
+    if (sig.exact_output_count.has_value()) doc["exact_output_count"] = *sig.exact_output_count;
+    if (sig.min_output_count.has_value())   doc["min_output_count"]   = *sig.min_output_count;
+    if (sig.max_output_count.has_value())   doc["max_output_count"]   = *sig.max_output_count;
+    if (sig.min_input_count.has_value())    doc["min_input_count"]    = *sig.min_input_count;
+    if (sig.max_input_count.has_value())    doc["max_input_count"]    = *sig.max_input_count;
+    return doc;
+}
+
+nlohmann::json to_json(const infra::DerivationResult& r) {
+    return {
+        {"group",              domain::group_name(r.group)},
+        {"members",            r.members},
+        {"true_positives",     r.true_positives},
+        {"false_negatives",    r.false_negatives},
+        {"conflict_positives", r.conflict_positives},
+        {"wild_positives",     r.wild_positives},
+        {"confidence",         r.confidence},
+        {"acceptable",         r.acceptable},
+        {"notes",              r.notes},
+        {"candidate",          to_json(r.candidate)},
     };
 }
 
@@ -211,7 +346,10 @@ void register_routes(httplib::Server& svr) {
         }
         const auto s = infra::state_repository().find_shader_by_sha(sha);
         if (!s.has_value()) { send_error(res, 404, "no shader with that sha"); return; }
-        send_json(res, to_json(*s));
+        // Detailed view: include full DXBC element arrays + RDEF.
+        nlohmann::json doc = to_json(*s);
+        doc["features_detailed"] = to_json_detailed(s->features());
+        send_json(res, doc);
     });
 
     // ── Surfaces ──
@@ -243,9 +381,67 @@ void register_routes(httplib::Server& svr) {
         });
     });
 
+    // ── Signatures ──
+    // List the Layer-2 signature library. Useful for inspecting which
+    // hand-curated + derived signatures are currently installed.
+    svr.Get("/api/v1/signatures", [](const httplib::Request&, httplib::Response& res) {
+        const auto& lib = domain::classification_service().signature_library();
+        nlohmann::json arr = nlohmann::json::array();
+        for (const auto& sig : lib) arr.push_back(to_json(sig));
+        send_json(res, {{"count", arr.size()}, {"items", arr}});
+    });
+
+    // ── Seed ──
+    // Layer-1 hash seed provenance: which file the hashes came from,
+    // counts by stage, parse warnings.
+    svr.Get("/api/v1/seed", [](const httplib::Request&, httplib::Response& res) {
+        const auto& cs = domain::classification_service();
+        send_json(res, {
+            {"source_name",     cs.seed_source_name()},
+            {"source_path",     cs.seed_source_path().string()},
+            {"pixel_hashes",    cs.seed_pixel_count()},
+            {"compute_hashes",  cs.seed_compute_count()},
+            {"warnings",        cs.seed_load_warnings()},
+        });
+    });
+
+    // ── REST coexistence ──
+    // Cached result of the boot-time REST detection.
+    svr.Get("/api/v1/rest", [](const httplib::Request&, httplib::Response& res) {
+        const auto& r = infra::cached_rest_presence();
+        send_json(res, {
+            {"detected",   r.detected},
+            {"addon_path", r.addon_path.string()},
+            {"ini_path",   r.ini_path.string()},
+        });
+    });
+
     // ── Training ──
     svr.Get("/api/v1/training", [](const httplib::Request&, httplib::Response& res) {
         send_json(res, to_json(infra::state_repository().session().training()));
+    });
+
+    // Read-only derivation: runs the synthesizer against the current
+    // shader population and returns the candidate signatures + their
+    // cross-validation metrics WITHOUT installing them. Use this to
+    // preview what /training/run would do.
+    svr.Get("/api/v1/training/preview", [](const httplib::Request&, httplib::Response& res) {
+        const auto shaders = infra::state_repository().list_shaders();
+        infra::DerivationConfig cfg;
+        const auto results = infra::derive_signatures(shaders, cfg);
+
+        nlohmann::json arr = nlohmann::json::array();
+        std::size_t would_install = 0;
+        for (const auto& r : results) {
+            arr.push_back(to_json(r));
+            if (r.acceptable) ++would_install;
+        }
+        send_json(res, {
+            {"derived_count",  results.size()},
+            {"would_install",  would_install},
+            {"shader_count",   shaders.size()},
+            {"results",        arr},
+        });
     });
 
     svr.Post("/api/v1/training/run", [](const httplib::Request&, httplib::Response& res) {
@@ -297,14 +493,77 @@ void register_routes(httplib::Server& svr) {
 
     // ── Diagnostics ──
     svr.Get("/api/v1/diagnostics", [](const httplib::Request&, httplib::Response& res) {
-        const auto sess = infra::state_repository().session();
+        const auto sess    = infra::state_repository().session();
+        const auto shaders = infra::state_repository().list_shaders();
+
+        // Per-group breakdown: count + how many have at least one bind.
+        // Cap at ShaderGroup::Count so anyone extending the enum doesn't
+        // overflow the array silently.
+        constexpr std::size_t kGroupCount = static_cast<std::size_t>(domain::ShaderGroup::Count);
+        std::array<std::size_t, kGroupCount> total_per_group{};
+        std::array<std::size_t, kGroupCount> bound_per_group{};
+        for (const auto& s : shaders) {
+            const auto g = static_cast<std::size_t>(s.classification().group);
+            if (g >= kGroupCount) continue;
+            ++total_per_group[g];
+            if (s.observation().bind_count > 0) ++bound_per_group[g];
+        }
+        nlohmann::json by_group = nlohmann::json::array();
+        for (std::size_t i = 0; i < kGroupCount; ++i) {
+            if (total_per_group[i] == 0) continue;
+            by_group.push_back({
+                {"group",         domain::group_name(static_cast<domain::ShaderGroup>(i))},
+                {"shader_count",  total_per_group[i]},
+                {"bound_count",   bound_per_group[i]},
+            });
+        }
+
         send_json(res, {
             {"shader_count",   infra::state_repository().shader_count()},
             {"surface_count",  infra::state_repository().list_surfaces().size()},
             {"presents",       sess.counters().presents},
+            {"draws",          sess.counters().draws},
+            {"dispatches",     sess.counters().dispatches},
             {"pipelines",      sess.counters().pipelines},
             {"frame_index",    sess.frame_index()},
             {"library_size",   domain::classification_service().signature_library().size()},
+            {"by_group",       by_group},
+        });
+    });
+
+    // ── Logs ──
+    // In-memory ring buffer (last 512 entries). The optional ?limit=
+    // and ?since_seq= params let callers tail incrementally.
+    svr.Get("/api/v1/logs", [](const httplib::Request& req, httplib::Response& res) {
+        std::size_t limit = 128;
+        if (req.has_param("limit")) {
+            try { limit = std::stoul(req.get_param_value("limit")); } catch (...) {}
+        }
+        if (limit == 0)     limit = 128;
+        if (limit > 512)    limit = 512;
+
+        std::uint64_t since_seq = 0;
+        if (req.has_param("since_seq")) {
+            try { since_seq = std::stoull(req.get_param_value("since_seq")); } catch (...) {}
+        }
+
+        const auto entries = ::shadingway::logging::recent_logs(limit);
+        nlohmann::json arr = nlohmann::json::array();
+        std::uint64_t max_seq = since_seq;
+        for (const auto& e : entries) {
+            if (e.seq <= since_seq) continue;
+            if (e.seq > max_seq) max_seq = e.seq;
+            arr.push_back({
+                {"seq",          e.seq},
+                {"level",        e.level},
+                {"timestamp_us", e.timestamp_us},
+                {"message",      e.message},
+            });
+        }
+        send_json(res, {
+            {"count",   arr.size()},
+            {"max_seq", max_seq},
+            {"items",   arr},
         });
     });
 

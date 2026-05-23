@@ -30,8 +30,14 @@ struct RestPresence {
 };
 
 // Scans the directory containing shadingway.addon for REST's DLL +
-// INI. Best-effort, no exceptions.
+// INI. Best-effort, no exceptions. Also caches the result; subsequent
+// `cached_rest_presence()` calls return the last detection without
+// re-scanning the filesystem.
 RestPresence detect_rest();
+
+// Returns the most recent `detect_rest()` result. If detect_rest() has
+// never been called this session, `detected` is false and paths are empty.
+const RestPresence& cached_rest_presence();
 
 struct SeedLoadResult {
     enum class Source { None, ShadingwayIni, RestIni, Embedded };

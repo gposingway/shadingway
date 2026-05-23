@@ -142,6 +142,10 @@ SeedLoadResult parse_rest_ini(const std::filesystem::path& path,
 
 } // namespace
 
+namespace {
+RestPresence g_last_rest_presence;
+}
+
 RestPresence detect_rest() {
     RestPresence out;
     const auto addon64 = std::filesystem::absolute(kRestAddon64);
@@ -157,8 +161,11 @@ RestPresence detect_rest() {
         const auto ini = std::filesystem::absolute(kRestIni);
         if (std::filesystem::exists(ini)) out.ini_path = ini;
     }
+    g_last_rest_presence = out;
     return out;
 }
+
+const RestPresence& cached_rest_presence() { return g_last_rest_presence; }
 
 SeedLoadResult load_seed() {
     const auto sw = std::filesystem::absolute(kShadingwaySeed);

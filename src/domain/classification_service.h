@@ -12,6 +12,8 @@
 #include "../infra/signature_evaluator.h"
 #include "shader.h"
 
+#include <filesystem>
+#include <string>
 #include <unordered_map>
 #include <vector>
 
@@ -56,10 +58,27 @@ public:
     std::size_t seed_pixel_count() const { return seed_pixel_.size(); }
     std::size_t seed_compute_count() const { return seed_compute_.size(); }
 
+    // Seed provenance — set alongside the seed maps so diagnostics can
+    // report where the hashes came from.
+    void set_seed_provenance(std::string source_name,
+                             std::filesystem::path source_path,
+                             std::vector<std::string> warnings) {
+        seed_source_name_    = std::move(source_name);
+        seed_source_path_    = std::move(source_path);
+        seed_load_warnings_  = std::move(warnings);
+    }
+    const std::string&            seed_source_name()    const { return seed_source_name_; }
+    const std::filesystem::path&  seed_source_path()    const { return seed_source_path_; }
+    const std::vector<std::string>& seed_load_warnings() const { return seed_load_warnings_; }
+
 private:
     std::unordered_map<uint32_t, ShaderGroup> seed_pixel_;
     std::unordered_map<uint32_t, ShaderGroup> seed_compute_;
     std::vector<infra::GroupSignature>        signature_library_;
+
+    std::string                               seed_source_name_;
+    std::filesystem::path                     seed_source_path_;
+    std::vector<std::string>                  seed_load_warnings_;
 };
 
 // Process-wide service. Caller injects seed/library at startup.

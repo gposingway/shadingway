@@ -49,11 +49,15 @@ void wire_classification_service() {
     cs.set_signature_library(shadingway::infra::builtin_signatures());
 
     // Layer-1 seed: parse REST INI format from the addon folder.
-    const auto seed = shadingway::infra::load_seed();
+    auto seed = shadingway::infra::load_seed();
+    cs.set_seed_provenance(
+        shadingway::infra::seed_source_name(seed.source),
+        seed.source_path,
+        seed.warnings);
     cs.set_seed_pixel(std::move(seed.pixel_hashes));
     cs.set_seed_compute(std::move(seed.compute_hashes));
     shadingway::logging::info(
-        std::string("seed source: ") + shadingway::infra::seed_source_name(seed.source) +
+        std::string("seed source: ") + cs.seed_source_name() +
         " (" + std::to_string(cs.seed_pixel_count()) + " pixel + " +
         std::to_string(cs.seed_compute_count()) + " compute hashes)");
 }
