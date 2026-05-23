@@ -253,6 +253,20 @@ namespace shadingway::pipeline
                         auto rdef = parse_rdef(bytes.data(), bytes.size());
                         shader_profiles().set_parsed_dxbc(h, std::move(parsed), std::move(rdef));
                         processed_total_.fetch_add(1, std::memory_order_relaxed);
+
+                        // v0.22.3: feed Layer-1 (resolved-by-static)
+                        // profiles into constant_discovery here, since
+                        // the match stage will skip them on
+                        // signature_evaluated=true. Non-Layer-1
+                        // profiles still get fed by the match stage
+                        // after match_best runs. Without this, Layer-1
+                        // shaders' RDEF data is never seen by the
+                        // constant aggregator and they don't
+                        // contribute to constant promotion.
+                        if (auto snap = shader_profiles().find_by_handle(h);
+                            snap && snap->signature_evaluated && snap->parsed_dxbc.valid) {
+                            constant_discovery().note_profile(*snap);
+                        }
                     }
                 }
                 set_running(false);

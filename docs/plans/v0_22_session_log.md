@@ -194,6 +194,84 @@ the morning after the new build is verified to work in-game.
    doesn't trigger — that's correct. Manual revalidation works via
    `POST /api/v1/training/revalidate`.
 
+### Morning session (post-test) findings — v0.22.1 → v0.22.3
+
+**v0.22.1: signature derivation uses resolved_group as ground truth**
+
+First in-game test showed `seed_members: 0` for every group despite
+22,993 profiles classified as Normals. Root cause: my Phase 2 derivation
+walked the seed CRC map and called `find_by_crc()` per entry. The 7.1
+INI's CRCs have drifted through 4 patches (game now on 7.5). Layer-2
+signature matcher had ALREADY classified thousands of profiles correctly
+using the hand-written Normals signature, but my code was ignoring that
+ground truth.
+
+Fix: `gather_members_by_group` walks the profile table filtered by
+`resolved_group`. Sources of resolved_group (Layer-1 CRC, Layer-2
+signature, Layer-3 probe, cache replay, manual promote) all contribute.
+
+Result: Normals derivation produced 16,174 members, 16,172 matched,
+2 missed, 0 conflicts, 0 wild positives.
+
+**v0.22.2: relax acceptable from 100%-recall to threshold**
+
+Strict `true_positives == seed_members_parsed` was unrealistic with
+16K members. Switched to `recall >= acceptance_threshold` (default
+0.95). Confidence-conflict-penalty stays — conflicts are real bugs;
+misses are noise.
+
+**v0.22.3: don't skip work, batch it (architectural pattern fix)**
+
+User raised the architectural principle: "short-circuiting for
+performance but leaving incomplete work is bad. I'm fine with batching,
+so we don't saturate the user's machine from the get go, but we need
+to make sure we're not skipping work."
+
+Audit found THREE skip-work patterns:
+
+1. **shader_profile.cpp Layer-1 short-circuit** (FIXED).
+   Layer-1-resolved profiles were marked `signature_evaluated=true`
+   immediately, which made `handles_needing_hashing` and
+   `handles_needing_dxbc_parse` skip them. This blocked DXBC parsing
+   for all cache-replayed + seed-matched profiles → derivation had no
+   training data. Fixed: remove the early-skip in hashing/parsing
+   queues; ALSO put Layer-1 profiles into pending_hashing_ at
+   creation so counter math stays consistent. Match stage still
+   skips on signature_evaluated (correct — it's the trump card).
+
+2. **set_parsed_dxbc pending_match counter leak** (FIXED).
+   With Layer-1 profiles now flowing through parsing, they completed
+   parse and pending_match_++ — but the match stage skipped them, so
+   the counter leaked. Fixed: guard the pending_match_ increment to
+   only fire when the matcher will actually process.
+
+3. **resolution_pipeline.cpp note_profile never called for Layer-1**
+   (FIXED). The match stage was the only caller of
+   `constant_discovery().note_profile(snap)`. Since the match stage
+   skips Layer-1 profiles, their RDEF data never reached the
+   constant aggregator. Fixed: call note_profile from the parse stage
+   when signature_evaluated is already true (Layer-1 case).
+
+4. **event_router.cpp Settled-mode lite path** (DOCUMENTED, NOT FIXED).
+   In Settled mode, new pipelines go through `on_pipeline_created_lite`
+   which doesn't capture bytecode at all AND marks signature_evaluated
+   true unconditionally. If FFXIV creates new shaders in Settled mode
+   (zone change, character class, weather effects), they get
+   classified by Layer-1 only (or stay None) — and their bytecode is
+   forever unavailable for derivation. This is the largest remaining
+   skip. To fix: pass bytecode to lite path, capture it (subject to
+   storage cap), increment pending_hashing_ — let the rate-limited
+   worker eventually process. Deferring to v0.22.x because it's a
+   bigger change than tonight's session warrants without observing
+   the v0.22.3 fix's effect first.
+
+5. **constant_discovery.cpp settled-skip** (KNOWN, NOT FIXED).
+   `note_profile` returns early when settled. Reasoning: promotions
+   are based on N-observations windows that close at Settled. But this
+   means new shaders in Settled never contribute their CB layouts to
+   discovery either. Less impactful than #4 because constants tend to
+   be game-wide invariants by Settled time. Worth revisiting after #4.
+
 ### Known limitations / follow-ups
 
 - Version constants still drift across 4 files (vcxproj, version.txt,

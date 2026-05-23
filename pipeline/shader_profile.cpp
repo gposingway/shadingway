@@ -83,8 +83,12 @@ namespace shadingway::pipeline
             bytecode_bytes_stored_.fetch_add(code_size, std::memory_order_relaxed);
         }
 
-        // Static CRC32 lookup - the fast Layer-1 path. If we know this hash
-        // already, no further analysis is needed.
+        // Static CRC32 lookup — the fast Layer-1 path. If we know this hash,
+        // group resolution is settled immediately. v0.22.3: the profile
+        // STILL flows through hashing + parsing so signature derivation has
+        // training data. Only the matcher stage short-circuits via
+        // signature_evaluated (set below); hashing and parsing run for all
+        // profiles with bytecode.
         const ffxiv::GroupId static_group = is_compute
                                                 ? ffxiv::resolve_compute_hash(crc32)
                                                 : ffxiv::resolve_pixel_hash(crc32);
@@ -94,15 +98,20 @@ namespace shadingway::pipeline
         {
             result.resolved_by_static = true;
             result.resolved_group = static_group;
-            // We mark signature_evaluated=true so the pipeline stages skip this
-            // profile (we already know the answer). This profile counts toward
-            // signature_evaluated immediately; it never enters pending_hashing.
+            // Trump card for the matcher: we know the answer; don't re-match.
+            // But we still want SHA + DXBC parse done so derivation can learn
+            // from these profiles.
             profile->signature_evaluated.store(true, std::memory_order_release);
             signature_evaluated_.fetch_add(1, std::memory_order_relaxed);
         }
-        else if (!profile->bytecode.empty())
+
+        // Every profile with bytecode enters the hashing pipeline. The
+        // background-worker rate limit (FrameBudget) keeps this from
+        // saturating the machine on startup. We do NOT short-circuit
+        // hashing/parsing for Layer-1 hits — the work eventually completes,
+        // just behind the bytecode-needing-analysis backlog.
+        if (!profile->bytecode.empty())
         {
-            // Profile begins life pending Hashing (Stage 2 will pick it up).
             pending_hashing_.fetch_add(1, std::memory_order_relaxed);
         }
 
@@ -224,7 +233,15 @@ namespace shadingway::pipeline
             if (!prev)
             {
                 pending_dxbc_parse_.fetch_sub(1, std::memory_order_relaxed);
-                pending_match_.fetch_add(1, std::memory_order_relaxed);
+                // v0.22.3: only enter pending_match if the matcher will
+                // actually run. Layer-1-resolved profiles have
+                // signature_evaluated=true already (set at capture) and
+                // are skipped by handles_needing_match. Without this
+                // guard, pending_match_ leaks one count per Layer-1
+                // profile that gets parsed.
+                if (!it->second->signature_evaluated.load(std::memory_order_acquire)) {
+                    pending_match_.fetch_add(1, std::memory_order_relaxed);
+                }
             }
         }
     }
@@ -338,8 +355,10 @@ namespace shadingway::pipeline
         {
             if (out.size() >= limit)
                 break;
-            if (p->signature_evaluated.load(std::memory_order_acquire))
-                continue; // static-resolved, skip
+            // v0.22.3: removed signature_evaluated short-circuit (see
+            // handles_needing_dxbc_parse for rationale). Layer-1 resolved
+            // profiles still need to be hashed so SHA-256 lookups work and
+            // so DXBC parsing has its prerequisite.
             if (p->hashed.load(std::memory_order_acquire))
                 continue;
             if (p->bytecode.empty())
@@ -357,8 +376,14 @@ namespace shadingway::pipeline
         {
             if (out.size() >= limit)
                 break;
-            if (p->signature_evaluated.load(std::memory_order_acquire))
-                continue;
+            // v0.22.3: removed `signature_evaluated` short-circuit. The prior
+            // optimization skipped DXBC parsing for Layer-1 hash-matched
+            // profiles to save CPU. But Phase 2 signature derivation needs
+            // parsed DXBC as training data — without parsing the Layer-1
+            // profiles, derivation has zero members for groups whose seed
+            // CRCs still match (UI, MotionVectors, etc.). The matching
+            // stage still skips on signature_evaluated, so this only adds
+            // parse work, not re-matching.
             if (!p->hashed.load(std::memory_order_acquire))
                 continue;
             if (p->dxbc_parsed.load(std::memory_order_acquire))
