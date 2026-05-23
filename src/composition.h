@@ -26,4 +26,9 @@ void apply_debug_logging();
 // Idempotent.
 void apply_enabled();
 
+// Apply Configuration.ui_bypass_enabled to UiBypassService. Drives
+// whether ReShade's render_effects fires on the first UI draw of
+// each frame so post-processing doesn't blur the HUD. Idempotent.
+void apply_ui_bypass();
+
 } // namespace shadingway::composition

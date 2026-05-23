@@ -14,6 +14,7 @@
 #include "../domain/session.h"
 #include "../domain/shader.h"
 #include "../domain/surface.h"
+#include "../domain/ui_bypass_service.h"
 #include "../infra/dxbc.h"
 #include "../infra/dxbc_rdef.h"
 #include "../infra/logging.h"
@@ -232,6 +233,7 @@ nlohmann::json to_json(const domain::Configuration& c) {
         {"rest_addon_path",          c.rest_addon_path()},
         {"publishing_mode_override", domain::publishing_mode_override_name(c.publishing_mode_override())},
         {"debug_logging",            c.debug_logging()},
+        {"ui_bypass_enabled",        c.ui_bypass_enabled()},
     };
 }
 
@@ -507,6 +509,21 @@ void register_routes(httplib::Server& svr) {
         send_json(res, {{"unbound", unbound}});
     });
 
+    // ── UI bypass ──
+    // Reports whether render_effects is being fired before the first
+    // UI draw of each frame (so post-processing doesn't blur the HUD).
+    // GET is purely diagnostic; the on/off toggle lives on
+    // Configuration.ui_bypass_enabled (PUT /api/v1/config).
+    svr.Get("/api/v1/ui-bypass", [](const httplib::Request&, httplib::Response& res) {
+        const auto s = domain::ui_bypass_service().stats();
+        send_json(res, {
+            {"enabled",            s.enabled},
+            {"runtime_attached",   s.runtime_attached},
+            {"triggers_total",     s.triggers_total},
+            {"last_trigger_frame", s.last_trigger_frame},
+        });
+    });
+
     // ── Publishing ──
     svr.Get("/api/v1/publishing", [](const httplib::Request&, httplib::Response& res) {
         const auto stats = domain::publishing_service().stats();
@@ -571,10 +588,11 @@ void register_routes(httplib::Server& svr) {
         }
 
         // Track which subsystems need re-application.
-        bool seed_changed     = false;
+        bool seed_changed       = false;
         bool publishing_changed = false;
-        bool debug_changed    = false;
-        bool enabled_changed  = false;
+        bool debug_changed      = false;
+        bool enabled_changed    = false;
+        bool ui_bypass_changed  = false;
 
         infra::state_repository().mutate_configuration([&](domain::Configuration& c) {
             if (body.contains("enabled") && body["enabled"].is_boolean()) {
@@ -613,22 +631,28 @@ void register_routes(httplib::Server& svr) {
                 const auto v = body["debug_logging"].get<bool>();
                 if (v != c.debug_logging()) { c.set_debug_logging(v); debug_changed = true; }
             }
+            if (body.contains("ui_bypass_enabled") && body["ui_bypass_enabled"].is_boolean()) {
+                const auto v = body["ui_bypass_enabled"].get<bool>();
+                if (v != c.ui_bypass_enabled()) { c.set_ui_bypass_enabled(v); ui_bypass_changed = true; }
+            }
         });
 
         if (debug_changed)      composition::apply_debug_logging();
         if (enabled_changed)    composition::apply_enabled();
         if (seed_changed)       composition::wire_classification_service();
         if (publishing_changed) composition::apply_publishing_mode();
+        if (ui_bypass_changed)  composition::apply_ui_bypass();
 
         const bool persisted = infra::state_repository().save();
 
         send_json(res, {
             {"configuration",      to_json(infra::state_repository().configuration())},
             {"applied", {
-                {"seed_reloaded",          seed_changed},
-                {"publishing_re_evaluated", publishing_changed},
-                {"debug_toggled",          debug_changed},
-                {"enabled_toggled",        enabled_changed},
+                {"seed_reloaded",            seed_changed},
+                {"publishing_re_evaluated",  publishing_changed},
+                {"debug_toggled",            debug_changed},
+                {"enabled_toggled",          enabled_changed},
+                {"ui_bypass_toggled",        ui_bypass_changed},
             }},
             {"persisted",          persisted},
         });
@@ -1046,6 +1070,7 @@ void register_routes(httplib::Server& svr) {
                 "POST   /api/v1/training/run",
                 "POST   /api/v1/publishing/reset",
                 "GET    /api/v1/publishing",
+                "GET    /api/v1/ui-bypass    (toggle via PUT /api/v1/config ui_bypass_enabled)",
                 "GET    /api/v1/control",
                 "POST   /api/v1/control/enable",
                 "POST   /api/v1/control/disable",

@@ -185,6 +185,7 @@
     <ClInclude Include="src\domain\session.h" />
     <ClInclude Include="src\domain\shader.h" />
     <ClInclude Include="src\domain\surface.h" />
+    <ClInclude Include="src\domain\ui_bypass_service.h" />
     <ClInclude Include="src\infra\addon_paths.h" />
     <ClInclude Include="src\infra\dxbc.h" />
     <ClInclude Include="src\infra\dxbc_rdef.h" />
@@ -216,6 +217,7 @@
     <ClCompile Include="src\domain\session.cpp" />
     <ClCompile Include="src\domain\shader.cpp" />
     <ClCompile Include="src\domain\surface.cpp" />
+    <ClCompile Include="src\domain\ui_bypass_service.cpp" />
     <ClCompile Include="src\infra\addon_paths.cpp" />
     <ClCompile Include="src\infra\dxbc.cpp" />
     <ClCompile Include="src\infra\dxbc_rdef.cpp" />

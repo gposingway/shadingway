@@ -49,6 +49,7 @@ nlohmann::json configuration_to_json(const domain::Configuration& c) {
         {"rest_addon_path",          c.rest_addon_path()},
         {"publishing_mode_override", domain::publishing_mode_override_name(c.publishing_mode_override())},
         {"debug_logging",            c.debug_logging()},
+        {"ui_bypass_enabled",        c.ui_bypass_enabled()},
     };
 }
 
@@ -66,6 +67,8 @@ void configuration_from_json(const nlohmann::json& j, domain::Configuration& c) 
             domain::parse_publishing_mode_override(j["publishing_mode_override"].get<std::string>()));
     if (j.contains("debug_logging") && j["debug_logging"].is_boolean())
         c.set_debug_logging(j["debug_logging"].get<bool>());
+    if (j.contains("ui_bypass_enabled") && j["ui_bypass_enabled"].is_boolean())
+        c.set_ui_bypass_enabled(j["ui_bypass_enabled"].get<bool>());
 }
 
 // ── GroupSignature persistence ────────────────────────────────────────

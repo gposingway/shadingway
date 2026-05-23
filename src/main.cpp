@@ -19,6 +19,7 @@
 #include "domain/configuration.h"
 #include "domain/publishing_service.h"
 #include "domain/session.h"
+#include "domain/ui_bypass_service.h"
 #include "infra/addon_paths.h"
 #include "infra/logging.h"
 #include "infra/reshade_bridge.h"
@@ -115,6 +116,12 @@ void apply_debug_logging() {
         shadingway::infra::state_repository().configuration().debug_logging());
 }
 
+void apply_ui_bypass() {
+    const bool on =
+        shadingway::infra::state_repository().configuration().ui_bypass_enabled();
+    shadingway::domain::ui_bypass_service().set_enabled(on);
+}
+
 void apply_enabled() {
     const bool now =
         shadingway::infra::state_repository().configuration().enabled();
@@ -153,6 +160,7 @@ void on_addon_load() {
 
     shadingway::composition::wire_classification_service();
     shadingway::composition::apply_publishing_mode();
+    shadingway::composition::apply_ui_bypass();
 
     // Build the semantic surface table + register Surfaces in the
     // repository so the HTTP API can list them from day one.

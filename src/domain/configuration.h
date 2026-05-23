@@ -56,9 +56,11 @@ public:
     // ── Behaviour overrides ──
     PublishingModeOverride publishing_mode_override() const { return publishing_mode_override_; }
     bool                   debug_logging()             const { return debug_logging_; }
+    bool                   ui_bypass_enabled()         const { return ui_bypass_enabled_; }
 
     void set_publishing_mode_override(PublishingModeOverride o) { publishing_mode_override_ = o; }
     void set_debug_logging(bool on)                              { debug_logging_ = on; }
+    void set_ui_bypass_enabled(bool on)                          { ui_bypass_enabled_ = on; }
 
 private:
     bool                    enabled_                  = true;
@@ -67,6 +69,10 @@ private:
     std::string             rest_addon_path_;
     PublishingModeOverride  publishing_mode_override_ = PublishingModeOverride::Auto;
     bool                    debug_logging_            = false;
+    // Default OFF — meddling with frame composition is opt-in. The
+    // user (or composition::apply_ui_bypass on REST detection) decides
+    // when to enable. Persisted across launches.
+    bool                    ui_bypass_enabled_        = false;
 };
 
 } // namespace shadingway::domain

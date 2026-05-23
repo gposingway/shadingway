@@ -8,6 +8,7 @@
 #include "../domain/publishing_service.h"
 #include "../domain/session.h"
 #include "../domain/shader.h"
+#include "../domain/ui_bypass_service.h"
 #include "dxbc.h"
 #include "dxbc_rdef.h"
 #include "logging.h"
@@ -435,6 +436,17 @@ bool on_draw(reshade::api::command_list* cmd_list,
     // mutex acquire.
     g_pending_draws.fetch_add(1, std::memory_order_relaxed);
 
+    // UI bypass: when the first UI-classified shader of the frame is
+    // about to draw, run ReShade's effect pipeline NOW on its bound
+    // RT 0 — so post-processing (DoF/bloom/colour) only touches the
+    // pre-UI image. The HUD then draws on top, untouched. Cheap when
+    // disabled (single atomic load + group check).
+    ::shadingway::domain::ui_bypass_service().trigger_pre_draw(
+        cmd_list, group,
+        state->render_targets.data(),
+        state->render_target_count,
+        current_frame());
+
     ::shadingway::domain::publishing_service().observe_draw(
         cmd_list, group,
         state->render_targets.data(),
@@ -515,9 +527,11 @@ void on_destroy_device(reshade::api::device* dev) {
 void on_init_runtime(reshade::api::effect_runtime* runtime) {
     ::shadingway::logging::info("reshade_bridge: effect runtime init");
     ::shadingway::domain::publishing_service().on_init_runtime(runtime);
+    ::shadingway::domain::ui_bypass_service().on_init_runtime(runtime);
 }
 
 void on_destroy_runtime(reshade::api::effect_runtime* runtime) {
+    ::shadingway::domain::ui_bypass_service().on_destroy_runtime(runtime);
     ::shadingway::domain::publishing_service().on_destroy_runtime(runtime);
     ::shadingway::logging::info("reshade_bridge: effect runtime destroy");
 }
