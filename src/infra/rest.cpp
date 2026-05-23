@@ -65,15 +65,23 @@ std::string trim(std::string s) {
 }
 
 std::optional<domain::ShaderGroup> resolve_group_by_name(std::string_view name) {
-    std::string lc(name);
-    for (auto& c : lc) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    // Normalise: lowercase, drop ANY non-alphanumeric character so we
+    // tolerate REST's actual INI strings ("Motion vectors",
+    // "Decal normals (water only)", "Before: Water, Env fog, Effects",
+    // …) instead of forcing the file to be hand-edited.
+    std::string lc;
+    lc.reserve(name.size());
+    for (char ch : name) {
+        const auto uc = static_cast<unsigned char>(ch);
+        if (std::isalnum(uc)) lc.push_back(static_cast<char>(std::tolower(uc)));
+    }
     if (lc == "motionvectors")            return domain::ShaderGroup::MotionVectors;
     if (lc == "normals")                  return domain::ShaderGroup::Normals;
     if (lc == "ui")                       return domain::ShaderGroup::UI;
     if (lc == "decalnormals")             return domain::ShaderGroup::DecalNormals;
     if (lc == "material")                 return domain::ShaderGroup::Material;
     if (lc == "transforms")               return domain::ShaderGroup::Transforms;
-    if (lc == "ui_2" || lc == "ui2")      return domain::ShaderGroup::UI_2;
+    if (lc == "ui2")                      return domain::ShaderGroup::UI_2;
     if (lc == "beforewaterenvfogeffects") return domain::ShaderGroup::BeforeWaterEnvFogEffects;
     if (lc == "beforeeffects")            return domain::ShaderGroup::BeforeEffects;
     if (lc == "decalnormalswateronly")    return domain::ShaderGroup::DecalNormalsWaterOnly;
