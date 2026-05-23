@@ -1,0 +1,195 @@
+// shadingway/src/infra/rest.cpp
+
+#include "pch.h"
+
+#include "rest.h"
+
+#include "logging.h"
+
+#include <filesystem>
+#include <fstream>
+#include <string>
+#include <string_view>
+
+namespace shadingway::infra {
+
+const char* seed_source_name(SeedLoadResult::Source s) {
+    switch (s) {
+        case SeedLoadResult::Source::None:          return "none";
+        case SeedLoadResult::Source::ShadingwayIni: return "shadingway_ini";
+        case SeedLoadResult::Source::RestIni:       return "rest_ini";
+        case SeedLoadResult::Source::Embedded:      return "embedded";
+    }
+    return "unknown";
+}
+
+namespace {
+
+constexpr const char* kShadingwaySeed = "shadingway-seed-hashes.ini";
+constexpr const char* kRestIni        = "ReshadeEffectShaderToggler.ini";
+constexpr const char* kRestAddon64    = "ReshadeEffectShaderToggler.addon64";
+constexpr const char* kRestAddon32    = "ReshadeEffectShaderToggler.addon";
+
+// REST INI section header: [Group5_PixelShaders] / [Group5] / [Group5_Constants]
+enum class SectionKind { Unknown, GroupRoot, PixelShaders, ComputeShaders };
+
+struct SectionId { SectionKind kind = SectionKind::Unknown; int group_number = -1; };
+
+SectionId parse_section_header(std::string_view header) {
+    SectionId out;
+    if (header.substr(0, 5) != "Group") return out;
+    std::size_t i = 5;
+    int num = 0;
+    while (i < header.size() && std::isdigit(static_cast<unsigned char>(header[i]))) {
+        num = num * 10 + (header[i] - '0');
+        ++i;
+    }
+    if (i == 5) return out;
+    out.group_number = num;
+
+    if (i == header.size())  { out.kind = SectionKind::GroupRoot; return out; }
+    if (header[i] != '_')    return out;
+    const auto suffix = header.substr(i + 1);
+    if      (suffix == "PixelShaders")   out.kind = SectionKind::PixelShaders;
+    else if (suffix == "ComputeShaders") out.kind = SectionKind::ComputeShaders;
+    return out;
+}
+
+std::string trim(std::string s) {
+    auto is_ws = [](unsigned char c) { return c == ' ' || c == '\t' || c == '\r' || c == '\n'; };
+    while (!s.empty() && is_ws(s.front())) s.erase(s.begin());
+    while (!s.empty() && is_ws(s.back()))  s.pop_back();
+    return s;
+}
+
+std::optional<domain::ShaderGroup> resolve_group_by_name(std::string_view name) {
+    std::string lc(name);
+    for (auto& c : lc) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    if (lc == "motionvectors")            return domain::ShaderGroup::MotionVectors;
+    if (lc == "normals")                  return domain::ShaderGroup::Normals;
+    if (lc == "ui")                       return domain::ShaderGroup::UI;
+    if (lc == "decalnormals")             return domain::ShaderGroup::DecalNormals;
+    if (lc == "material")                 return domain::ShaderGroup::Material;
+    if (lc == "transforms")               return domain::ShaderGroup::Transforms;
+    if (lc == "ui_2" || lc == "ui2")      return domain::ShaderGroup::UI_2;
+    if (lc == "beforewaterenvfogeffects") return domain::ShaderGroup::BeforeWaterEnvFogEffects;
+    if (lc == "beforeeffects")            return domain::ShaderGroup::BeforeEffects;
+    if (lc == "decalnormalswateronly")    return domain::ShaderGroup::DecalNormalsWaterOnly;
+    return std::nullopt;
+}
+
+SeedLoadResult parse_rest_ini(const std::filesystem::path& path,
+                              SeedLoadResult::Source source) {
+    SeedLoadResult out;
+    out.source      = source;
+    out.source_path = path;
+
+    std::ifstream in(path);
+    if (!in) {
+        out.warnings.push_back("could not open " + path.string());
+        return out;
+    }
+
+    std::unordered_map<int, domain::ShaderGroup>      group_id_by_number;
+    std::unordered_map<int, std::vector<uint32_t>>    pixel_lists;
+    std::unordered_map<int, std::vector<uint32_t>>    compute_lists;
+
+    SectionId current;
+    std::string line;
+    while (std::getline(in, line)) {
+        line = trim(line);
+        if (line.empty() || line.front() == ';' || line.front() == '#') continue;
+        if (line.front() == '[' && line.back() == ']') {
+            current = parse_section_header(std::string_view(line).substr(1, line.size() - 2));
+            continue;
+        }
+        const auto eq = line.find('=');
+        if (eq == std::string::npos) continue;
+        const auto key   = trim(line.substr(0, eq));
+        const auto value = trim(line.substr(eq + 1));
+
+        if (current.kind == SectionKind::GroupRoot) {
+            if (key == "Name") {
+                if (const auto g = resolve_group_by_name(value); g.has_value())
+                    group_id_by_number[current.group_number] = *g;
+            }
+        } else if (current.kind == SectionKind::PixelShaders ||
+                   current.kind == SectionKind::ComputeShaders) {
+            if (key.rfind("ShaderHash", 0) != 0) continue;
+            uint32_t hash = 0;
+            try { hash = static_cast<uint32_t>(std::stoul(value)); }
+            catch (...) { continue; }
+            auto& vec = (current.kind == SectionKind::PixelShaders)
+                            ? pixel_lists[current.group_number]
+                            : compute_lists[current.group_number];
+            vec.push_back(hash);
+        }
+    }
+
+    for (const auto& [num, hashes] : pixel_lists) {
+        const auto it = group_id_by_number.find(num);
+        if (it == group_id_by_number.end()) continue;
+        for (auto h : hashes) out.pixel_hashes[h] = it->second;
+    }
+    for (const auto& [num, hashes] : compute_lists) {
+        const auto it = group_id_by_number.find(num);
+        if (it == group_id_by_number.end()) continue;
+        for (auto h : hashes) out.compute_hashes[h] = it->second;
+    }
+
+    return out;
+}
+
+} // namespace
+
+RestPresence detect_rest() {
+    RestPresence out;
+    const auto addon64 = std::filesystem::absolute(kRestAddon64);
+    const auto addon32 = std::filesystem::absolute(kRestAddon32);
+    if (std::filesystem::exists(addon64)) {
+        out.detected = true;
+        out.addon_path = addon64;
+    } else if (std::filesystem::exists(addon32)) {
+        out.detected = true;
+        out.addon_path = addon32;
+    }
+    if (out.detected) {
+        const auto ini = std::filesystem::absolute(kRestIni);
+        if (std::filesystem::exists(ini)) out.ini_path = ini;
+    }
+    return out;
+}
+
+SeedLoadResult load_seed() {
+    const auto sw = std::filesystem::absolute(kShadingwaySeed);
+    if (std::filesystem::exists(sw)) {
+        auto r = parse_rest_ini(sw, SeedLoadResult::Source::ShadingwayIni);
+        if (!r.pixel_hashes.empty() || !r.compute_hashes.empty()) {
+            ::shadingway::logging::info(
+                "rest: loaded " + std::to_string(r.pixel_hashes.size()) + " pixel + " +
+                std::to_string(r.compute_hashes.size()) + " compute seed hashes from " +
+                sw.string());
+            return r;
+        }
+    }
+
+    const auto rest = std::filesystem::absolute(kRestIni);
+    if (std::filesystem::exists(rest)) {
+        auto r = parse_rest_ini(rest, SeedLoadResult::Source::RestIni);
+        if (!r.pixel_hashes.empty() || !r.compute_hashes.empty()) {
+            ::shadingway::logging::info(
+                "rest: loaded " + std::to_string(r.pixel_hashes.size()) + " pixel + " +
+                std::to_string(r.compute_hashes.size()) + " compute seed hashes from REST INI " +
+                rest.string());
+            return r;
+        }
+    }
+
+    SeedLoadResult empty;
+    empty.source = SeedLoadResult::Source::None;
+    ::shadingway::logging::info(
+        "rest: no seed INI found; classification will rely on Layer-2 signatures alone");
+    return empty;
+}
+
+} // namespace shadingway::infra

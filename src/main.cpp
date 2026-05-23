@@ -18,6 +18,7 @@
 #include "domain/session.h"
 #include "infra/logging.h"
 #include "infra/reshade_bridge.h"
+#include "infra/rest.h"
 #include "infra/signature_evaluator.h"
 #include "infra/state_repository.h"
 
@@ -38,13 +39,41 @@ extern "C" __declspec(dllexport) const char *DESCRIPTION =
 
 namespace {
 
-void wire_classification_service_defaults() {
+void wire_classification_service() {
     auto& cs = shadingway::domain::classification_service();
-    // Seed library starts with the hand-written Normals signature; the
-    // INI-based hash seed gets loaded later once the seed-INI parser
-    // lands (currently part of the deleted ffxiv/seed_loader; will be
-    // re-introduced as a small utility in infra/).
+
+    // Layer-2 signatures: hand-written + (later, after training)
+    // derived ones.
     cs.set_signature_library(shadingway::infra::builtin_signatures());
+
+    // Layer-1 seed: parse REST INI format from the addon folder.
+    const auto seed = shadingway::infra::load_seed();
+    cs.set_seed_pixel(std::move(seed.pixel_hashes));
+    cs.set_seed_compute(std::move(seed.compute_hashes));
+    shadingway::logging::info(
+        std::string("seed source: ") + shadingway::infra::seed_source_name(seed.source) +
+        " (" + std::to_string(cs.seed_pixel_count()) + " pixel + " +
+        std::to_string(cs.seed_compute_count()) + " compute hashes)");
+}
+
+void detect_rest_set_publishing_mode() {
+    const auto rest = shadingway::infra::detect_rest();
+    if (rest.detected) {
+        shadingway::logging::info(
+            "REST detected at " + rest.addon_path.string() +
+            " — defaulting to cooperative publishing mode");
+        shadingway::infra::state_repository().mutate_session(
+            [](shadingway::domain::Session& s) {
+                s.set_publishing_mode(shadingway::domain::PublishingMode::Cooperative);
+            });
+    } else {
+        shadingway::logging::info(
+            "REST not detected — defaulting to standalone publishing mode");
+        shadingway::infra::state_repository().mutate_session(
+            [](shadingway::domain::Session& s) {
+                s.set_publishing_mode(shadingway::domain::PublishingMode::Standalone);
+            });
+    }
 }
 
 void on_addon_load() {
@@ -60,12 +89,16 @@ void on_addon_load() {
             // Session starts in Bootstrapping by default; nothing to set.
         });
 
-    wire_classification_service_defaults();
+    wire_classification_service();
+    detect_rest_set_publishing_mode();
 
     shadingway::logging::info(
         "Shadingway: classification service seeded with " +
         std::to_string(shadingway::domain::classification_service().signature_library().size()) +
-        " built-in signature(s)");
+        " signature(s) and " +
+        std::to_string(shadingway::domain::classification_service().seed_pixel_count() +
+                       shadingway::domain::classification_service().seed_compute_count()) +
+        " seed hash(es)");
 
     // Hook the ReShade event surface. The bridge starts background
     // workers as a side effect of registration.
