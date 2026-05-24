@@ -89,50 +89,37 @@ void UiBypassService::trigger_pre_draw(reshade::api::command_list* cmd_list,
         rt_h      = src_desc.texture.height;
         rt_format = static_cast<uint32_t>(src_desc.texture.format);
 
-        // Resolution + colour-target gate.
-        const auto bb_w = ::shadingway::domain::publishing_service().backbuffer_width();
-        const auto bb_h = ::shadingway::domain::publishing_service().backbuffer_height();
-        const auto is_colour_target = [](uint32_t f) {
-            using F = reshade::api::format;
-            switch (static_cast<F>(f)) {
-                case F::r8g8b8a8_typeless:
-                case F::r8g8b8a8_unorm:
-                case F::r8g8b8a8_unorm_srgb:
-                case F::r8g8b8a8_snorm:
-                case F::r8g8b8a8_uint:
-                case F::r8g8b8a8_sint:
-                case F::b8g8r8a8_typeless:
-                case F::b8g8r8a8_unorm:
-                case F::b8g8r8a8_unorm_srgb:
-                case F::b8g8r8x8_typeless:
-                case F::b8g8r8x8_unorm:
-                case F::b8g8r8x8_unorm_srgb:
-                case F::r10g10b10a2_typeless:
-                case F::r10g10b10a2_unorm:
-                case F::r10g10b10a2_uint:
-                case F::r11g11b10_float:
-                case F::r16g16b16a16_typeless:
-                case F::r16g16b16a16_unorm:
-                case F::r16g16b16a16_snorm:
-                case F::r16g16b16a16_uint:
-                case F::r16g16b16a16_sint:
-                case F::r16g16b16a16_float:
-                case F::r32g32b32_typeless:
-                case F::r32g32b32_float:
-                case F::r32g32b32_uint:
-                case F::r32g32b32_sint:
-                case F::r32g32b32a32_typeless:
-                case F::r32g32b32a32_float:
-                case F::r32g32b32a32_uint:
-                case F::r32g32b32a32_sint:
-                    return true;
-                default:
-                    return false;
-            }
-        };
-        if (bb_w == 0 || bb_h == 0 ||
-            rt_w != bb_w || rt_h != bb_h ||
-            !is_colour_target(rt_format)) {
+        // Gate: target RT must exactly match the swap-chain back
+        // buffer in dimensions AND format.
+        //
+        // Earlier iterations (colour-target whitelist, dimensions-only)
+        // failed because FFXIV draws UI to MULTIPLE colour-capable
+        // backbuffer-sized targets per frame, in a specific order
+        // along the render chain:
+        //
+        //   world → HDR RGBA16F intermediate → tonemap → RGBA8 final
+        //
+        // The first UI-classified draw in some scenes (esp. characters
+        // with HDR overlays) lands on the RGBA16F intermediate. Firing
+        // render_effects there processes the pre-tonemap image and
+        // never reaches the final back buffer.
+        //
+        // The non-bug case fires on RGBA8 — the post-tonemap chain
+        // that ends in present. backbuffer_format is exactly that
+        // (R8G8B8A8_UNORM == 28 in this user's swap chain).
+        //
+        // Live query confirmed: when we fire on RGBA16F, the
+        // observation ring shows 5 separate UI shaders writing to
+        // format=28 (backbuffer format) in the same frame, all
+        // marked skipped_already_fired. Tightening the gate to
+        // require exact backbuffer-format match diverts the trigger
+        // to one of those — the actual HUD-composition chain.
+        const auto bb_w   = ::shadingway::domain::publishing_service().backbuffer_width();
+        const auto bb_h   = ::shadingway::domain::publishing_service().backbuffer_height();
+        const auto bb_fmt = ::shadingway::domain::publishing_service().backbuffer_format();
+        const uint32_t bb_fmt_v = static_cast<uint32_t>(bb_fmt);
+        if (bb_w == 0 || bb_h == 0 || bb_fmt_v == 0 ||
+            rt_w != bb_w || rt_h != bb_h || rt_format != bb_fmt_v) {
             skipped_wrong_target_.fetch_add(1, std::memory_order_relaxed);
             const uint64_t packed = (uint64_t(rt_w) << 32) | uint64_t(rt_h);
             last_skipped_wh_.store(packed, std::memory_order_release);
