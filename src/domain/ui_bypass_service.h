@@ -29,12 +29,8 @@
 
 #include <reshade.hpp>
 
-#include <array>
 #include <atomic>
 #include <cstdint>
-#include <mutex>
-#include <unordered_set>
-#include <vector>
 
 namespace shadingway::domain {
 
@@ -63,19 +59,6 @@ public:
     };
     static const char* decision_name(Decision d);
 
-    // Single observation event. Captured per UI-classified draw,
-    // deduped within a frame by (sha, decision) so repeated identical
-    // events from the same frame collapse to one entry.
-    struct Observation {
-        uint64_t                              frame              = 0;
-        uint64_t                              pipeline_handle    = 0;
-        ::shadingway::pipeline::Sha256Digest  sha{};
-        uint32_t                              rt_width           = 0;
-        uint32_t                              rt_height          = 0;
-        uint32_t                              rt_format          = 0;
-        Decision                              decision           = Decision::SkippedDisabled;
-    };
-
     struct Stats {
         bool        enabled              = false;
         bool        runtime_attached     = false;
@@ -91,16 +74,7 @@ public:
     };
     Stats stats() const;
 
-    // Returns a copy of all observations in the ring (oldest first).
-    // The query_engine source provider walks this for the
-    // "ui_bypass_observations" table.
-    std::vector<Observation> all_observations() const;
-
 private:
-    static constexpr std::size_t kRingCapacity = 4096;  // ~hundreds of frames at 5-10 events/frame after dedup
-
-    void push_observation_unlocked(const Observation& obs);
-
     std::atomic<bool>                                enabled_{false};
     std::atomic<reshade::api::effect_runtime*>       runtime_{nullptr};
     std::atomic<uint64_t>                            last_trigger_frame_{0};
@@ -110,16 +84,6 @@ private:
     std::atomic<uint64_t>                            skipped_wrong_target_{0};
     std::atomic<uint64_t>                            last_skipped_wh_{0};
     std::atomic<uint32_t>                            last_skipped_format_{0};
-
-    mutable std::mutex                               ring_mutex_;
-    std::array<Observation, kRingCapacity>           ring_{};
-    std::size_t                                      ring_head_  = 0;
-    std::size_t                                      ring_count_ = 0;
-    // Per-frame dedup key set. Cleared on frame boundary. Key is
-    // (sha first-8-bytes << 8) | decision_byte. Bounds ring growth
-    // from FFXIV's ~256 UI draws/frame down to ~5-10 unique events.
-    std::unordered_set<uint64_t>                     frame_dedup_keys_;
-    uint64_t                                         frame_dedup_frame_ = 0;
 };
 
 UiBypassService& ui_bypass_service();

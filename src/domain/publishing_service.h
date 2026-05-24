@@ -66,6 +66,8 @@ public:
     //   - runtime not yet attached
     void observe_draw(reshade::api::command_list* cmd_list,
                       ShaderGroup current_group,
+                      uint64_t source_pipeline_handle,
+                      const ::shadingway::pipeline::Sha256Digest& source_sha,
                       const reshade::api::resource_view* render_targets,
                       uint32_t render_target_count);
 
@@ -79,6 +81,8 @@ public:
     // capture frame N-1's data (invisible at 60Hz).
     void observe_dispatch(reshade::api::command_list* cmd_list,
                           ShaderGroup current_group,
+                          uint64_t source_pipeline_handle,
+                          const ::shadingway::pipeline::Sha256Digest& source_sha,
                           const reshade::api::resource_view* uavs,
                           uint32_t uav_count);
 

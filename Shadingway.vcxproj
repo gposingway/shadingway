@@ -192,6 +192,7 @@
     <ClInclude Include="src\infra\dxbc_rdef.h" />
     <ClInclude Include="src\infra\logging.h" />
     <ClInclude Include="src\infra\matrix_classifier.h" />
+    <ClInclude Include="src\infra\observe.h" />
     <ClInclude Include="src\infra\reshade_bridge.h" />
     <ClInclude Include="src\infra\rest.h" />
     <ClInclude Include="src\infra\sha256.h" />
@@ -225,6 +226,7 @@
     <ClCompile Include="src\infra\dxbc_rdef.cpp" />
     <ClCompile Include="src\infra\logging.cpp" />
     <ClCompile Include="src\infra\matrix_classifier.cpp" />
+    <ClCompile Include="src\infra\observe.cpp" />
     <ClCompile Include="src\infra\reshade_bridge.cpp" />
     <ClCompile Include="src\infra\rest.cpp" />
     <ClCompile Include="src\infra\sha256.cpp" />

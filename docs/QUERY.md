@@ -160,43 +160,93 @@ distinct value of the group field.
 Each source is a flat JSON record set. Every field below can appear in
 `where` / `sort` / `select` / `aggregate.group_by`.
 
-### `ui_bypass_observations` — per-UI-draw event ring
+### `events` — generic observation ring
 
-Per-frame deduped (by `sha256` + `decision`) capture of every
-UI-classified draw the bridge dispatches to `UiBypassService`. Ring
-holds the last 4096 events. Lets you see exactly which shader / target
-the bypass gate decided on, per frame.
+Single ring (8192 entries) where every `observe::emit()` call from any
+subsystem lands. Per-frame dedup at emit time collapses repeated events
+within a frame (the caller picks the dedup granularity via a key hash).
+Filter on `category` to scope.
 
 | Field | Type | Notes |
 |---|---|---|
-| `frame` | uint64 | Session-relative frame index. |
+| `timestamp_us` | uint64 | Microseconds since addon load. Set by `emit`. |
+| `frame` | uint64 | Session-relative frame index. Set by `emit`. |
+| `category` | string | Subsystem identifier (see below). |
+| _payload_ | varies | Each category has its own field set (lifted to top-level keys). |
+
+**Known categories + their payload schemas:**
+
+#### `ui_bypass` — every classified UI draw the bypass service sees
+
+Dedup: `(sha256, decision)` per frame.
+
+| Field | Type | Notes |
+|---|---|---|
 | `pipeline_handle` | uint64 | ReShade pipeline handle. |
-| `sha256` | string (hex) | Bound pixel shader's SHA-256. |
-| `rt_width` | uint32 | Bound RT 0 width. |
-| `rt_height` | uint32 | Bound RT 0 height. |
-| `rt_format` | uint32 | Bound RT 0 format (DXGI numeric — see `reshade::api::format`). |
-| `decision` | string | One of: `fired`, `skipped_wrong_target`, `skipped_already_fired`, `skipped_no_target`, `skipped_disabled`. |
+| `sha256` | string | Bound PS SHA-256. |
+| `rt_width`, `rt_height` | uint32 | Bound RT 0 dimensions. |
+| `rt_format` | uint32 | DXGI format value. |
+| `decision` | string | `fired` \| `skipped_wrong_target` \| `skipped_already_fired` \| `skipped_no_target` \| `skipped_disabled` |
+
+#### `publishing_capture` — every capture decision per (semantic, source shader)
+
+Emitted by `PublishingService::observe_draw` and `observe_dispatch`
+for each table entry the classified group matches. Dedup:
+`(semantic, source_sha, decision)` per frame.
+
+| Field | Type | Notes |
+|---|---|---|
+| `semantic` | string | `NORMALS`, `MATERIAL`, `DECALS`, `DECALS_WATER`, `ALBEDO`, `MOTIONVECTORS` |
+| `source_group` | string | ShaderGroup of the draw the capture was triggered from. |
+| `source_sha` | string | Pixel/compute shader SHA-256 that triggered the candidate capture. |
+| `source_pipeline` | uint64 | Pipeline handle. |
+| `rt_slot` (pixel) / `cs_uav_slot` (compute) | int | Slot the table entry pointed at (the OTHER field is absent). |
+| `rt_width`, `rt_height` | uint32 | Bound source dimensions. |
+| `rt_format` | uint32 | Source format (DXGI numeric). |
+| `decision` | string | `captured` \| `skipped_size_mismatch` \| `skipped_format_mismatch` \| `skipped_shape_locked` \| `skipped_null_view` \| `skipped_null_resource` \| `skipped_not_texture_2d` |
 
 **Recipes:**
 
 ```jsonc
-// Confirm the bypass is firing on the backbuffer, not an intermediate
+// What's getting captured into NORMALS right now? Which source shaders?
 {
-  "source": "ui_bypass_observations",
-  "where":  [{"field":"decision","op":"eq","value":"fired"}],
-  "aggregate": {"group_by":"rt_format","metric":"count"}
-}
-// Expect: one row, rt_format == publishing.backbuffer_format.
-
-// Which UI shaders write to backbuffer-sized targets that AREN'T the backbuffer?
-{
-  "source": "ui_bypass_observations",
-  "where":  [{"field":"decision","op":"eq","value":"skipped_wrong_target"}],
+  "source": "events",
+  "where":  [{"field":"category","op":"eq","value":"publishing_capture"},
+             {"field":"semantic","op":"eq","value":"NORMALS"},
+             {"field":"decision","op":"eq","value":"captured"}],
   "sort":   [{"field":"frame","dir":"desc"}],
-  "select": ["sha256","rt_width","rt_height","rt_format"],
   "limit":  20
 }
+
+// Distinct source SHAs that ever fed each surface — find the canonical one
+{
+  "source": "events",
+  "where":  [{"field":"category","op":"eq","value":"publishing_capture"},
+             {"field":"decision","op":"eq","value":"captured"}],
+  "aggregate": {"group_by":"semantic","metric":"count"}
+}
+
+// Per-surface format distribution — spot non-canonical first-locks
+{
+  "source": "events",
+  "where":  [{"field":"category","op":"eq","value":"publishing_capture"},
+             {"field":"semantic","op":"eq","value":"DECALS_WATER"},
+             {"field":"decision","op":"eq","value":"captured"}],
+  "aggregate": {"group_by":"source_sha","metric":"count"}
+}
+
+// What categories are emitting? (discovery)
+{
+  "source": "events",
+  "aggregate": {"group_by":"category","metric":"count"}
+}
 ```
+
+> **Future:** any new subsystem that wants instrumentation calls
+> `observe::emit(frame, "my_category", dedup_key, {payload})` — no
+> need to register a source, declare a schema, or add an endpoint.
+> The query engine picks it up automatically; the only required doc
+> update is adding the category's payload schema to this file.
 
 ### `shaders` — full shader repository
 

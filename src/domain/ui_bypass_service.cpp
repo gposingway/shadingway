@@ -5,6 +5,7 @@
 #include "ui_bypass_service.h"
 
 #include "../infra/logging.h"
+#include "../infra/observe.h"
 #include "publishing_service.h"
 
 namespace shadingway::domain {
@@ -28,28 +29,7 @@ void UiBypassService::on_init_runtime(reshade::api::effect_runtime* rt) {
 void UiBypassService::on_destroy_runtime(reshade::api::effect_runtime* /*rt*/) {
     runtime_.store(nullptr, std::memory_order_release);
     last_trigger_frame_.store(0, std::memory_order_release);
-    std::lock_guard lock(ring_mutex_);
-    frame_dedup_keys_.clear();
-    frame_dedup_frame_ = 0;
     ::shadingway::logging::info("ui_bypass: runtime released");
-}
-
-void UiBypassService::push_observation_unlocked(const Observation& obs) {
-    // Per-frame dedup by (sha first-8-bytes, decision). Multiple
-    // identical events within a frame collapse to one ring entry.
-    if (obs.frame != frame_dedup_frame_) {
-        frame_dedup_keys_.clear();
-        frame_dedup_frame_ = obs.frame;
-    }
-    uint64_t sha_prefix8 = 0;
-    for (int i = 0; i < 8; ++i)
-        sha_prefix8 = (sha_prefix8 << 8) | obs.sha[i];
-    const uint64_t key = (sha_prefix8 & ~0xFFull) | static_cast<uint64_t>(obs.decision);
-    if (!frame_dedup_keys_.insert(key).second) return;  // duplicate
-
-    ring_[ring_head_] = obs;
-    ring_head_ = (ring_head_ + 1) % kRingCapacity;
-    if (ring_count_ < kRingCapacity) ++ring_count_;
 }
 
 void UiBypassService::trigger_pre_draw(reshade::api::command_list* cmd_list,
@@ -135,16 +115,23 @@ void UiBypassService::trigger_pre_draw(reshade::api::command_list* cmd_list,
         decision = Decision::Fired;
     } while (false);
 
-    Observation obs;
-    obs.frame           = current_frame;
-    obs.pipeline_handle = ps_handle;
-    obs.sha             = sha;
-    obs.rt_width        = rt_w;
-    obs.rt_height       = rt_h;
-    obs.rt_format       = rt_format;
-    obs.decision        = decision;
-    std::lock_guard lock(ring_mutex_);
-    push_observation_unlocked(obs);
+    // Emit into the generic event ring. Dedup key collapses repeated
+    // (sha, decision) within the same frame so FFXIV's ~256 UI draws
+    // per frame don't drown the cross-frame history.
+    uint64_t sha_prefix8 = 0;
+    for (int i = 0; i < 8; ++i)
+        sha_prefix8 = (sha_prefix8 << 8) | sha[i];
+    const uint64_t dedup_key =
+        sha_prefix8 ^ (static_cast<uint64_t>(decision) * 0x9E3779B97F4A7C15ULL);
+
+    ::shadingway::observe::emit(current_frame, "ui_bypass", dedup_key, {
+        {"pipeline_handle", ps_handle},
+        {"sha256",          ::shadingway::pipeline::to_hex(sha)},
+        {"rt_width",        rt_w},
+        {"rt_height",       rt_h},
+        {"rt_format",       rt_format},
+        {"decision",        decision_name(decision)},
+    });
 }
 
 UiBypassService::Stats UiBypassService::stats() const {
@@ -163,19 +150,6 @@ UiBypassService::Stats UiBypassService::stats() const {
     s.last_skipped_height   = static_cast<uint32_t>(skip_wh & 0xFFFFFFFFu);
     s.last_skipped_format   = last_skipped_format_.load(std::memory_order_acquire);
     return s;
-}
-
-std::vector<UiBypassService::Observation>
-UiBypassService::all_observations() const {
-    std::vector<Observation> out;
-    std::lock_guard lock(ring_mutex_);
-    out.reserve(ring_count_);
-    const std::size_t start = (ring_count_ < kRingCapacity) ? 0 : ring_head_;
-    for (std::size_t i = 0; i < ring_count_; ++i) {
-        const std::size_t idx = (start + i) % kRingCapacity;
-        out.push_back(ring_[idx]);
-    }
-    return out;
 }
 
 UiBypassService& ui_bypass_service() {

@@ -5,8 +5,10 @@
 #include "publishing_service.h"
 
 #include "../infra/logging.h"
+#include "../infra/observe.h"
 #include "../infra/reshade_bridge.h"
 #include "../infra/state_repository.h"
+#include "../infra/sha256.h"
 #include "session.h"
 
 #include <reshade.hpp>
@@ -22,6 +24,26 @@ uint64_t fnv1a_hash_handle(uint64_t handle) {
         h *= 0x100000001b3ULL;
     }
     return h;
+}
+
+// Helper: hash a string for use as part of an observe dedup key.
+uint64_t fnv1a_string(const std::string& s) {
+    uint64_t h = 0xcbf29ce484222325ULL;
+    for (char c : s) {
+        h ^= static_cast<uint8_t>(c);
+        h *= 0x100000001b3ULL;
+    }
+    return h;
+}
+
+// Build a dedup key for a publishing capture event. Collapses
+// repeated (semantic, source_sha, decision) tuples within one frame.
+uint64_t publishing_dedup_key(const std::string& semantic,
+                               const ::shadingway::pipeline::Sha256Digest& sha,
+                               uint64_t decision_tag) {
+    uint64_t sha_prefix = 0;
+    for (int i = 0; i < 8; ++i) sha_prefix = (sha_prefix << 8) | sha[i];
+    return fnv1a_string(semantic) ^ sha_prefix ^ (decision_tag * 0x9E3779B97F4A7C15ULL);
 }
 
 } // namespace
@@ -276,6 +298,8 @@ bool PublishingService::ensure_owned_unlocked(
 
 void PublishingService::observe_draw(reshade::api::command_list* cmd_list,
                                       ShaderGroup current_group,
+                                      uint64_t source_pipeline_handle,
+                                      const ::shadingway::pipeline::Sha256Digest& source_sha,
                                       const reshade::api::resource_view* render_targets,
                                       uint32_t render_target_count) {
     if (cmd_list == nullptr || render_target_count == 0) return;
@@ -285,6 +309,27 @@ void PublishingService::observe_draw(reshade::api::command_list* cmd_list,
     const auto mode = publishing_mode_mirror_.load(std::memory_order_acquire);
     if (mode == PublishingMode::Disabled) return;
 
+    const uint64_t frame = ::shadingway::infra::current_frame();
+    const std::string source_group_name = group_name(current_group);
+
+    auto emit_capture = [&](const SemanticEntry& e,
+                            const std::string& decision,
+                            uint32_t rt_w, uint32_t rt_h, uint32_t rt_format) {
+        const uint64_t decision_tag = fnv1a_string(decision);
+        ::shadingway::observe::emit(frame, "publishing_capture",
+            publishing_dedup_key(e.name, source_sha, decision_tag), {
+                {"semantic",        e.name},
+                {"source_group",    source_group_name},
+                {"source_sha",      ::shadingway::pipeline::to_hex(source_sha)},
+                {"source_pipeline", source_pipeline_handle},
+                {"rt_slot",         e.rt_index},
+                {"rt_width",        rt_w},
+                {"rt_height",       rt_h},
+                {"rt_format",       rt_format},
+                {"decision",        decision},
+            });
+    };
+
     // Locate entries whose group matches and rt_index is in range.
     for (const auto& e : table_) {
         if (e.source_group != current_group) continue;
@@ -292,12 +337,17 @@ void PublishingService::observe_draw(reshade::api::command_list* cmd_list,
         if (static_cast<uint32_t>(e.rt_index) >= render_target_count) continue;
 
         const auto rtv = render_targets[e.rt_index];
-        if (rtv.handle == 0) continue;
+        if (rtv.handle == 0) { emit_capture(e, "skipped_null_view", 0, 0, 0); continue; }
         const auto src_res = dev->get_resource_from_view(rtv);
-        if (src_res.handle == 0) continue;
+        if (src_res.handle == 0) { emit_capture(e, "skipped_null_resource", 0, 0, 0); continue; }
 
         const auto src_desc = dev->get_resource_desc(src_res);
-        if (src_desc.type != reshade::api::resource_type::texture_2d) continue;
+        if (src_desc.type != reshade::api::resource_type::texture_2d) {
+            emit_capture(e, "skipped_not_texture_2d", 0, 0, 0); continue;
+        }
+        const uint32_t rt_w = src_desc.texture.width;
+        const uint32_t rt_h = src_desc.texture.height;
+        const uint32_t rt_format = static_cast<uint32_t>(src_desc.texture.format);
 
         // Format predicate. When a semantic entry pins a preferred
         // DXGI format, draws with any other format are filtered here
@@ -307,6 +357,7 @@ void PublishingService::observe_draw(reshade::api::command_list* cmd_list,
         if (e.preferred_format != reshade::api::format::unknown &&
             src_desc.texture.format != e.preferred_format) {
             skipped_shape_mismatch_.fetch_add(1, std::memory_order_relaxed);
+            emit_capture(e, "skipped_format_mismatch", rt_w, rt_h, rt_format);
             continue;
         }
 
@@ -318,26 +369,21 @@ void PublishingService::observe_draw(reshade::api::command_list* cmd_list,
         const uint32_t bb_w = backbuffer_width_.load(std::memory_order_acquire);
         const uint32_t bb_h = backbuffer_height_.load(std::memory_order_acquire);
         if (bb_w != 0 && bb_h != 0 &&
-            (src_desc.texture.width != bb_w || src_desc.texture.height != bb_h)) {
+            (rt_w != bb_w || rt_h != bb_h)) {
             skipped_size_mismatch_.fetch_add(1, std::memory_order_relaxed);
+            emit_capture(e, "skipped_size_mismatch", rt_w, rt_h, rt_format);
             continue;
         }
 
         // Allocate/match owned texture under mutex_.
         std::lock_guard lock(mutex_);
         auto& owned = owned_[e.name];
-        if (!ensure_owned_unlocked(owned,
-                                    src_desc.texture.width,
-                                    src_desc.texture.height,
-                                    src_desc.texture.format)) {
-            // The owned texture is already locked to a different shape
-            // (typically a different DXGI format at the same resolution
-            // — common when the same group fires across multiple
-            // g-buffer formats). Skipping rather than realloc'ing is
-            // the whole point of the lock; just count it so the gate
-            // is observable.
+        if (!ensure_owned_unlocked(owned, rt_w, rt_h, src_desc.texture.format)) {
+            // Already locked to a different shape (typically a
+            // different DXGI format at the same resolution).
             skipped_shape_mismatch_.fetch_add(1, std::memory_order_relaxed);
             ++owned.skipped_shape_mismatch;
+            emit_capture(e, "skipped_shape_locked", rt_w, rt_h, rt_format);
             continue;
         }
 
@@ -346,6 +392,7 @@ void PublishingService::observe_draw(reshade::api::command_list* cmd_list,
         ++owned.copy_count;
         owned.last_capture_frame = ::shadingway::infra::current_frame();
         copies_total_.fetch_add(1, std::memory_order_relaxed);
+        emit_capture(e, "captured", rt_w, rt_h, rt_format);
         // Surface aggregate state is no longer mutated per-draw (v0.30.16);
         // API/overlay merge OwnedTexture state via surface_snapshots().
 
@@ -380,6 +427,8 @@ void PublishingService::observe_draw(reshade::api::command_list* cmd_list,
 
 void PublishingService::observe_dispatch(reshade::api::command_list* cmd_list,
                                           ShaderGroup current_group,
+                                          uint64_t source_pipeline_handle,
+                                          const ::shadingway::pipeline::Sha256Digest& source_sha,
                                           const reshade::api::resource_view* uavs,
                                           uint32_t uav_count) {
     if (cmd_list == nullptr || uav_count == 0) return;
@@ -413,34 +462,57 @@ void PublishingService::observe_dispatch(reshade::api::command_list* cmd_list,
         }
     }
 
+    const uint64_t cs_frame = ::shadingway::infra::current_frame();
+    const std::string cs_group_name = group_name(current_group);
+    auto emit_dispatch = [&](const SemanticEntry& e, const std::string& decision,
+                             uint32_t rt_w, uint32_t rt_h, uint32_t rt_format) {
+        const uint64_t decision_tag = fnv1a_string(decision);
+        ::shadingway::observe::emit(cs_frame, "publishing_capture",
+            publishing_dedup_key(e.name, source_sha, decision_tag), {
+                {"semantic",        e.name},
+                {"source_group",    cs_group_name},
+                {"source_sha",      ::shadingway::pipeline::to_hex(source_sha)},
+                {"source_pipeline", source_pipeline_handle},
+                {"cs_uav_slot",     e.cs_uav_slot},
+                {"rt_width",        rt_w},
+                {"rt_height",       rt_h},
+                {"rt_format",       rt_format},
+                {"decision",        decision},
+            });
+    };
+
     for (const auto& e : table_) {
         if (e.source_group != current_group) continue;
         if (e.cs_uav_slot < 0) continue;
         if (static_cast<uint32_t>(e.cs_uav_slot) >= uav_count) continue;
 
         const auto uav = uavs[e.cs_uav_slot];
-        if (uav.handle == 0) continue;
+        if (uav.handle == 0) { emit_dispatch(e, "skipped_null_view", 0, 0, 0); continue; }
         const auto src_res = dev->get_resource_from_view(uav);
-        if (src_res.handle == 0) continue;
+        if (src_res.handle == 0) { emit_dispatch(e, "skipped_null_resource", 0, 0, 0); continue; }
 
         const auto src_desc = dev->get_resource_desc(src_res);
-        if (src_desc.type != reshade::api::resource_type::texture_2d) continue;
+        if (src_desc.type != reshade::api::resource_type::texture_2d) {
+            emit_dispatch(e, "skipped_not_texture_2d", 0, 0, 0); continue;
+        }
+        const uint32_t rt_w      = src_desc.texture.width;
+        const uint32_t rt_h      = src_desc.texture.height;
+        const uint32_t rt_format = static_cast<uint32_t>(src_desc.texture.format);
 
         // Format predicate (same logic as the pixel-RT path).
         if (e.preferred_format != reshade::api::format::unknown &&
             src_desc.texture.format != e.preferred_format) {
             skipped_shape_mismatch_.fetch_add(1, std::memory_order_relaxed);
+            emit_dispatch(e, "skipped_format_mismatch", rt_w, rt_h, rt_format);
             continue;
         }
 
         std::lock_guard lock(mutex_);
         auto& owned = owned_[e.name];
-        if (!ensure_owned_unlocked(owned,
-                                    src_desc.texture.width,
-                                    src_desc.texture.height,
-                                    src_desc.texture.format)) {
+        if (!ensure_owned_unlocked(owned, rt_w, rt_h, src_desc.texture.format)) {
             skipped_shape_mismatch_.fetch_add(1, std::memory_order_relaxed);
             ++owned.skipped_shape_mismatch;
+            emit_dispatch(e, "skipped_shape_locked", rt_w, rt_h, rt_format);
             continue;
         }
 
@@ -452,6 +524,7 @@ void PublishingService::observe_dispatch(reshade::api::command_list* cmd_list,
         ++owned.copy_count;
         owned.last_capture_frame = ::shadingway::infra::current_frame();
         copies_total_.fetch_add(1, std::memory_order_relaxed);
+        emit_dispatch(e, "captured", rt_w, rt_h, rt_format);
 
         if (mode == PublishingMode::Cooperative) continue;
 

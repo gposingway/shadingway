@@ -19,6 +19,7 @@
 #include "../infra/dxbc.h"
 #include "../infra/dxbc_rdef.h"
 #include "../infra/logging.h"
+#include "../infra/observe.h"
 #include "../infra/reshade_bridge.h"
 #include "../infra/rest.h"
 #include "../infra/sha256.h"
@@ -1288,17 +1289,18 @@ void register_routes(httplib::Server& svr) {
         nlohmann::json sources = nlohmann::json::array();
 
         sources.push_back({
-            {"name",        "ui_bypass_observations"},
-            {"description", "Per-UI-draw event ring (deduped per frame by sha+decision). "
-                            "Last ~hundreds of frames of bypass-trigger decisions."},
+            {"name",        "events"},
+            {"description", "Generic event ring — every observe::emit() call from any subsystem "
+                            "lands here. Filter on `category` to scope to a specific subsystem; "
+                            "all other fields are subsystem-specific payload. Per-frame dedup at "
+                            "emit time keeps high-frequency events (e.g. ~256 UI draws / frame) "
+                            "from drowning cross-frame history."},
             {"fields", nlohmann::json::array({
-                field("frame",           "uint64", "Session-relative frame index"),
-                field("pipeline_handle", "uint64", "ReShade pipeline handle of the bound PS"),
-                field("sha256",          "string", "SHA-256 hex of the bound PS"),
-                field("rt_width",        "uint32", "Bound RT 0 width"),
-                field("rt_height",       "uint32", "Bound RT 0 height"),
-                field("rt_format",       "uint32", "Bound RT 0 format (DXGI numeric)"),
-                field("decision",        "enum",   "fired | skipped_wrong_target | skipped_already_fired | skipped_no_target | skipped_disabled"),
+                field("timestamp_us",  "uint64", "Microseconds since addon load (set by emit)"),
+                field("frame",         "uint64", "Session-relative frame index (set by emit)"),
+                field("category",      "string", "Subsystem name. Known: ui_bypass, publishing_capture. "
+                                                 "Use `aggregate.group_by=category` to discover all live categories."),
+                field("...",           "any",    "Payload fields vary by category. See docs/QUERY.md for known schemas."),
             })},
         });
 
@@ -1452,23 +1454,12 @@ namespace {
 void register_query_sources() {
     using namespace shadingway::api::query;
 
-    // ── UI bypass observation events (per-draw, dedup'd per frame) ──
-    register_source("ui_bypass_observations", [] {
-        auto obs = domain::ui_bypass_service().all_observations();
-        std::vector<nlohmann::json> out;
-        out.reserve(obs.size());
-        for (const auto& o : obs) {
-            out.push_back({
-                {"frame",           o.frame},
-                {"pipeline_handle", o.pipeline_handle},
-                {"sha256",          ::shadingway::pipeline::to_hex(o.sha)},
-                {"rt_width",        o.rt_width},
-                {"rt_height",       o.rt_height},
-                {"rt_format",       o.rt_format},
-                {"decision",        domain::UiBypassService::decision_name(o.decision)},
-            });
-        }
-        return out;
+    // ── Generic events ring ── (every observe::emit ends up here)
+    // Subsumes the old ui_bypass_observations source. Filter by
+    // `category` for a specific subsystem; payload fields differ per
+    // category.
+    register_source("events", [] {
+        return ::shadingway::observe::snapshot();
     });
 
     // ── Shaders ── (full repo, flat schema)

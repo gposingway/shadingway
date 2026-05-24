@@ -436,20 +436,17 @@ bool on_draw(reshade::api::command_list* cmd_list,
     // mutex acquire.
     g_pending_draws.fetch_add(1, std::memory_order_relaxed);
 
+    // Resolve source SHA from the pipeline cache once — both UI
+    // bypass and publishing observation events want it.
+    ::shadingway::pipeline::Sha256Digest sha{};
+    if (const auto id = lookup_pipeline_id(state->active_ps_handle); id.has_value()) {
+        sha = id->sha256;
+    }
+
     // UI bypass: when a UI-classified shader is about to draw, the
     // service decides whether to fire render_effects on its bound
-    // RT 0 (gated to once per frame on backbuffer-resolution targets).
-    // We pass the pipeline handle + SHA so its observation ring can
-    // record exactly which shader / which target each decision was
-    // made against — that's how we debug live via
-    // /api/v1/ui-bypass/observations.
+    // RT 0 (gated to once per frame on the back buffer).
     if (group == domain::ShaderGroup::UI) {
-        ::shadingway::pipeline::Sha256Digest sha{};
-        // Cheap shared_lock; we already pay one for pipeline_group_and_note
-        // so this is roughly free in cache terms.
-        if (const auto id = lookup_pipeline_id(state->active_ps_handle); id.has_value()) {
-            sha = id->sha256;
-        }
         ::shadingway::domain::ui_bypass_service().trigger_pre_draw(
             cmd_list, group,
             state->active_ps_handle,
@@ -461,6 +458,8 @@ bool on_draw(reshade::api::command_list* cmd_list,
 
     ::shadingway::domain::publishing_service().observe_draw(
         cmd_list, group,
+        state->active_ps_handle,
+        sha,
         state->render_targets.data(),
         state->render_target_count);
     return false; // do not suppress the draw
@@ -486,8 +485,14 @@ bool on_dispatch(reshade::api::command_list* cmd_list,
     g_pending_dispatches.fetch_add(1, std::memory_order_relaxed);
 
     if (group != domain::ShaderGroup::None) {
+        ::shadingway::pipeline::Sha256Digest sha{};
+        if (const auto id = lookup_pipeline_id(state->active_cs_handle); id.has_value()) {
+            sha = id->sha256;
+        }
         ::shadingway::domain::publishing_service().observe_dispatch(
             cmd_list, group,
+            state->active_cs_handle,
+            sha,
             state->cs_uavs.data(),
             state->cs_uav_max_slot);
     }
