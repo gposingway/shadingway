@@ -86,13 +86,19 @@ public:
     // (single virtual call). Called once per present from reshade_bridge.
     void refresh_backbuffer_size();
 
-    // Read accessors for the cached swap-chain dimensions. Used by
-    // UiBypassService to reject UI draws whose RT 0 isn't at
-    // backbuffer resolution (preventing render_effects from firing
-    // on a tiny offscreen UI element like a name-plate or icon
-    // pre-render). Returns 0 until the first present settles.
+    // Read accessors for the cached swap-chain dimensions + format.
+    // Used by UiBypassService to reject UI draws whose RT 0 isn't the
+    // actual back buffer (preventing render_effects from firing on
+    // off-format intermediates — e.g. an R8_UNORM mask buffer at
+    // backbuffer dimensions, which we observed firing in Gridania at
+    // v0.30.23). Returns 0 / format::unknown until the first present
+    // settles.
     uint32_t backbuffer_width()  const { return backbuffer_width_.load(std::memory_order_acquire); }
     uint32_t backbuffer_height() const { return backbuffer_height_.load(std::memory_order_acquire); }
+    reshade::api::format backbuffer_format() const {
+        return static_cast<reshade::api::format>(
+            backbuffer_format_.load(std::memory_order_acquire));
+    }
 
     // Set the cached publishing-mode mirror. Called from
     // composition::apply_publishing_mode whenever the session-level
@@ -123,6 +129,7 @@ public:
         uint64_t    skipped_shape_mismatch   = 0;
         uint32_t    backbuffer_width         = 0;
         uint32_t    backbuffer_height        = 0;
+        uint32_t    backbuffer_format        = 0;
         bool        runtime_attached         = false;
     };
     Stats stats() const;
@@ -223,6 +230,10 @@ private:
     // gating until we do.
     std::atomic<uint32_t>                           backbuffer_width_  {0};
     std::atomic<uint32_t>                           backbuffer_height_ {0};
+    // reshade::api::format encoded as uint32_t so atomic works
+    // cleanly. Cached alongside dimensions; refreshed once per
+    // present. format::unknown == 0.
+    std::atomic<uint32_t>                           backbuffer_format_ {0};
     std::atomic<uint64_t>                           skipped_size_mismatch_  {0};
     std::atomic<uint64_t>                           skipped_shape_mismatch_ {0};
 

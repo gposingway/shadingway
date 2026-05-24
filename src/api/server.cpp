@@ -652,6 +652,7 @@ void register_routes(httplib::Server& svr) {
             {"skipped_shape_mismatch",   stats.skipped_shape_mismatch},
             {"backbuffer_width",         stats.backbuffer_width},
             {"backbuffer_height",        stats.backbuffer_height},
+            {"backbuffer_format",        stats.backbuffer_format},
             {"runtime_attached",         stats.runtime_attached},
             {"by_surface",               by_surface},
         });

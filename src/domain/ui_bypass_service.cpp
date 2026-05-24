@@ -84,10 +84,18 @@ void UiBypassService::trigger_pre_draw(reshade::api::command_list* cmd_list,
         rt_h      = src_desc.texture.height;
         rt_format = static_cast<uint32_t>(src_desc.texture.format);
 
-        // Resolution gate.
-        const auto bb_w = ::shadingway::domain::publishing_service().backbuffer_width();
-        const auto bb_h = ::shadingway::domain::publishing_service().backbuffer_height();
-        if (bb_w == 0 || bb_h == 0 || rt_w != bb_w || rt_h != bb_h) {
+        // Resolution + format gate. Require the bound RT to match the
+        // swap-chain back buffer EXACTLY — dimensions AND format. A
+        // backbuffer-sized intermediate at the wrong format (e.g.
+        // R8_UNORM mask, observed in Gridania pre-v0.30.24) still
+        // looks like a "UI" draw to our Layer-2 signature but is the
+        // wrong target for render_effects.
+        const auto bb_w   = ::shadingway::domain::publishing_service().backbuffer_width();
+        const auto bb_h   = ::shadingway::domain::publishing_service().backbuffer_height();
+        const auto bb_fmt = ::shadingway::domain::publishing_service().backbuffer_format();
+        const uint32_t bb_fmt_v = static_cast<uint32_t>(bb_fmt);
+        if (bb_w == 0 || bb_h == 0 || bb_fmt_v == 0 ||
+            rt_w != bb_w || rt_h != bb_h || rt_format != bb_fmt_v) {
             skipped_wrong_target_.fetch_add(1, std::memory_order_relaxed);
             const uint64_t packed = (uint64_t(rt_w) << 32) | uint64_t(rt_h);
             last_skipped_wh_.store(packed, std::memory_order_release);

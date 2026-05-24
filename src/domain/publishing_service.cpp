@@ -107,6 +107,21 @@ void PublishingService::refresh_backbuffer_size() {
     rt->get_screenshot_width_and_height(&w, &h);
     if (w == 0 || h == 0) return;
 
+    // Capture the actual back-buffer format too. Used by UiBypassService
+    // to reject single-channel / wrong-format intermediates at
+    // backbuffer dimensions (e.g. R8_UNORM mask buffers).
+    auto* dev = device_.load(std::memory_order_acquire);
+    reshade::api::format bb_fmt = reshade::api::format::unknown;
+    if (dev != nullptr) {
+        const auto bb = rt->get_current_back_buffer();
+        if (bb.handle != 0) {
+            const auto desc = dev->get_resource_desc(bb);
+            bb_fmt = desc.texture.format;
+        }
+    }
+    backbuffer_format_.store(static_cast<uint32_t>(bb_fmt),
+                              std::memory_order_release);
+
     const uint32_t old_w = backbuffer_width_.load(std::memory_order_acquire);
     const uint32_t old_h = backbuffer_height_.load(std::memory_order_acquire);
     if (w == old_w && h == old_h) return;
@@ -477,6 +492,7 @@ PublishingService::Stats PublishingService::stats() const {
     s.skipped_shape_mismatch   = skipped_shape_mismatch_.load(std::memory_order_acquire);
     s.backbuffer_width         = backbuffer_width_.load(std::memory_order_acquire);
     s.backbuffer_height        = backbuffer_height_.load(std::memory_order_acquire);
+    s.backbuffer_format        = backbuffer_format_.load(std::memory_order_acquire);
     s.runtime_attached         = runtime_.load(std::memory_order_acquire) != nullptr;
     return s;
 }
