@@ -1274,17 +1274,104 @@ void register_routes(httplib::Server& svr) {
 
     // ── Generic query engine ──
     // Compose any filter / sort / aggregate question without an
-    // addon rebuild. See src/api/query_engine.h for the body schema
-    // and supported predicate ops.
+    // addon rebuild. Full reference: docs/QUERY.md.
     //
     //   POST /api/v1/query   body: { source, where, sort, select,
     //                                limit, aggregate }
-    //   GET  /api/v1/query   lists registered sources
+    //   GET  /api/v1/query   self-describing schema for every source
     svr.Get("/api/v1/query", [](const httplib::Request&, httplib::Response& res) {
+        // Per-source field schemas. Kept in sync with the source
+        // providers below; docs/QUERY.md has the deep reference.
+        auto field = [](const char* name, const char* type, const char* desc) {
+            return nlohmann::json{{"name", name}, {"type", type}, {"description", desc}};
+        };
+        nlohmann::json sources = nlohmann::json::array();
+
+        sources.push_back({
+            {"name",        "ui_bypass_observations"},
+            {"description", "Per-UI-draw event ring (deduped per frame by sha+decision). "
+                            "Last ~hundreds of frames of bypass-trigger decisions."},
+            {"fields", nlohmann::json::array({
+                field("frame",           "uint64", "Session-relative frame index"),
+                field("pipeline_handle", "uint64", "ReShade pipeline handle of the bound PS"),
+                field("sha256",          "string", "SHA-256 hex of the bound PS"),
+                field("rt_width",        "uint32", "Bound RT 0 width"),
+                field("rt_height",       "uint32", "Bound RT 0 height"),
+                field("rt_format",       "uint32", "Bound RT 0 format (DXGI numeric)"),
+                field("decision",        "enum",   "fired | skipped_wrong_target | skipped_already_fired | skipped_no_target | skipped_disabled"),
+            })},
+        });
+
+        sources.push_back({
+            {"name",        "shaders"},
+            {"description", "Full shader repository — every pipeline the addon has captured."},
+            {"fields", nlohmann::json::array({
+                field("sha256",           "string", "SHA-256 hex"),
+                field("crc32",            "uint32", "Legacy hash (matches REST INI entries)"),
+                field("is_compute",       "bool",   "False = pixel shader"),
+                field("group",            "enum",   "Normals | UI | DecalNormals | MotionVectors | None | ..."),
+                field("provenance",       "enum",   "layer1_seed | layer2_signature | manual | derived_from_training | layer3_probe | unknown"),
+                field("confidence",       "float",  "0.0–1.0"),
+                field("evidence",         "string", "Classifier rationale (free-form)"),
+                field("bytecode_size",    "uint64", "DXBC size in bytes"),
+                field("input_count",      "uint64", "ISGN element count"),
+                field("output_count",     "uint64", "OSGN element count"),
+                field("has_rdef",         "bool",   "Constant-buffer reflection parsed cleanly"),
+                field("bind_count",       "uint64", "Legacy — no longer maintained on the hot path"),
+                field("first_seen_frame", "uint64", "Frame the addon first observed this pipeline binding"),
+                field("last_seen_frame",  "uint64", "Most recent bind"),
+            })},
+        });
+
+        sources.push_back({
+            {"name",        "signatures"},
+            {"description", "Active Layer-2 signature library (builtins + persisted from state file)."},
+            {"fields", nlohmann::json::array({
+                field("name",                  "string", "Signature identifier (auto:* for derived)"),
+                field("group",                 "enum",   "ShaderGroup this classifies into"),
+                field("persisted",             "bool",   "True = from state file; false = hand-curated builtin"),
+                field("confidence",            "int",    "Tiebreaker priority when multiple signatures match"),
+                field("min_bytecode_size",     "uint64", "Lower bound on bytecode length (0 = unbounded)"),
+                field("max_bytecode_size",     "uint64", "Upper bound (0 = unbounded)"),
+                field("required_output_count", "uint64", "Number of OSGN predicates"),
+                field("required_input_count",  "uint64", "Number of ISGN predicates"),
+                field("rationale",             "string", "Free-form description"),
+            })},
+        });
+
+        sources.push_back({
+            {"name",        "surfaces"},
+            {"description", "Engine-texture publication state — one row per registered Surface."},
+            {"fields", nlohmann::json::array({
+                field("name",                   "string", "NORMALS | MATERIAL | DECALS | DECALS_WATER | ALBEDO | MOTIONVECTORS"),
+                field("kind",                   "enum",   "texture"),
+                field("bound",                  "bool",   "update_texture_bindings has been called"),
+                field("copy_count",             "uint64", "Successful captures so far"),
+                field("last_capture_frame",     "uint64", "Most recent capture"),
+                field("locked_width",           "uint32", "First-capture-locked width"),
+                field("locked_height",          "uint32", "First-capture-locked height"),
+                field("locked_format",          "uint32", "First-capture-locked format (DXGI numeric)"),
+                field("skipped_shape_mismatch", "uint64", "Source draws rejected for shape mismatch"),
+                field("last_error",             "string", "Most recent capture error, if any"),
+            })},
+        });
+
+        sources.push_back({
+            {"name",        "logs"},
+            {"description", "Most recent 512 log entries from the in-memory ring."},
+            {"fields", nlohmann::json::array({
+                field("seq",          "uint64", "Monotonic counter across session. Use for cursor pagination."),
+                field("level",        "int",    "0=error 1=warning 2=info 3=debug"),
+                field("timestamp_us", "uint64", "Microseconds since addon load"),
+                field("message",      "string", "Log text"),
+            })},
+        });
+
         send_json(res, {
-            {"sources",    shadingway::api::query::registered_sources()},
+            {"docs",       "See docs/QUERY.md for the full reference + recipes."},
             {"predicates", {"eq","ne","lt","lte","gt","gte","in","prefix","contains","truthy","falsy"}},
             {"aggregates", {"count","sum:<field>","avg:<field>","min:<field>","max:<field>"}},
+            {"sources",    sources},
             {"example", {
                 {"source", "ui_bypass_observations"},
                 {"where",  {{{"field","decision"},{"op","eq"},{"value","fired"}}}},
