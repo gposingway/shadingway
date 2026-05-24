@@ -107,9 +107,9 @@ void PublishingService::refresh_backbuffer_size() {
     rt->get_screenshot_width_and_height(&w, &h);
     if (w == 0 || h == 0) return;
 
-    // Capture the actual back-buffer format too. Used by UiBypassService
-    // to reject single-channel / wrong-format intermediates at
-    // backbuffer dimensions (e.g. R8_UNORM mask buffers).
+    // Cache back-buffer format AND the set of back-buffer resource
+    // handles. UiBypassService gates on the handles (HDR-proof) and
+    // uses format as a diagnostic.
     auto* dev = device_.load(std::memory_order_acquire);
     reshade::api::format bb_fmt = reshade::api::format::unknown;
     if (dev != nullptr) {
@@ -121,6 +121,23 @@ void PublishingService::refresh_backbuffer_size() {
     }
     backbuffer_format_.store(static_cast<uint32_t>(bb_fmt),
                               std::memory_order_release);
+
+    // Enumerate all swap-chain back buffers (flip-discard usually has
+    // 2-3) and cache their resource handles. The hot-path gate
+    // checks membership against this set.
+    const uint32_t count = std::min<uint32_t>(
+        rt->get_back_buffer_count(),
+        static_cast<uint32_t>(kMaxBackBuffers));
+    for (uint32_t i = 0; i < count; ++i) {
+        backbuffer_handles_[i].store(rt->get_back_buffer(i).handle,
+                                      std::memory_order_release);
+    }
+    // Zero any unused slots so stale handles from a previous larger
+    // swap chain don't pretend to be valid back buffers.
+    for (uint32_t i = count; i < kMaxBackBuffers; ++i) {
+        backbuffer_handles_[i].store(0, std::memory_order_release);
+    }
+    backbuffer_count_.store(count, std::memory_order_release);
 
     const uint32_t old_w = backbuffer_width_.load(std::memory_order_acquire);
     const uint32_t old_h = backbuffer_height_.load(std::memory_order_acquire);
@@ -462,6 +479,16 @@ bool PublishingService::request_reload_effects() {
     if (rt == nullptr) return false;
     rt->reload_effect_next_frame(nullptr);
     return true;
+}
+
+bool PublishingService::is_back_buffer(uint64_t handle) const {
+    if (handle == 0) return false;
+    const uint32_t count = backbuffer_count_.load(std::memory_order_acquire);
+    for (uint32_t i = 0; i < count; ++i) {
+        if (backbuffer_handles_[i].load(std::memory_order_acquire) == handle)
+            return true;
+    }
+    return false;
 }
 
 std::size_t PublishingService::reset_all() {

@@ -89,37 +89,25 @@ void UiBypassService::trigger_pre_draw(reshade::api::command_list* cmd_list,
         rt_h      = src_desc.texture.height;
         rt_format = static_cast<uint32_t>(src_desc.texture.format);
 
-        // Gate: target RT must exactly match the swap-chain back
-        // buffer in dimensions AND format.
+        // Gate: target's underlying resource handle must equal one of
+        // the swap chain's back buffers. HDR-proof — works regardless
+        // of whether the back-buffer format is RGBA8 (SDR) or RGBA16F
+        // / R10G10B10A2 (HDR), because resource-handle equality
+        // doesn't care about format collisions between back buffer
+        // and HDR intermediates.
         //
-        // Earlier iterations (colour-target whitelist, dimensions-only)
-        // failed because FFXIV draws UI to MULTIPLE colour-capable
-        // backbuffer-sized targets per frame, in a specific order
-        // along the render chain:
+        // Earlier iterations (dimensions-only, colour-capable whitelist,
+        // format-match) all failed because FFXIV draws UI to multiple
+        // backbuffer-sized colour-capable targets per frame along the
+        // chain:  world → HDR intermediate → tonemap → final back
+        // buffer. The first UI-classified draw can land on the
+        // intermediate; render_effects fires there and never reaches
+        // the actual swap-chain back buffer.
         //
-        //   world → HDR RGBA16F intermediate → tonemap → RGBA8 final
-        //
-        // The first UI-classified draw in some scenes (esp. characters
-        // with HDR overlays) lands on the RGBA16F intermediate. Firing
-        // render_effects there processes the pre-tonemap image and
-        // never reaches the final back buffer.
-        //
-        // The non-bug case fires on RGBA8 — the post-tonemap chain
-        // that ends in present. backbuffer_format is exactly that
-        // (R8G8B8A8_UNORM == 28 in this user's swap chain).
-        //
-        // Live query confirmed: when we fire on RGBA16F, the
-        // observation ring shows 5 separate UI shaders writing to
-        // format=28 (backbuffer format) in the same frame, all
-        // marked skipped_already_fired. Tightening the gate to
-        // require exact backbuffer-format match diverts the trigger
-        // to one of those — the actual HUD-composition chain.
-        const auto bb_w   = ::shadingway::domain::publishing_service().backbuffer_width();
-        const auto bb_h   = ::shadingway::domain::publishing_service().backbuffer_height();
-        const auto bb_fmt = ::shadingway::domain::publishing_service().backbuffer_format();
-        const uint32_t bb_fmt_v = static_cast<uint32_t>(bb_fmt);
-        if (bb_w == 0 || bb_h == 0 || bb_fmt_v == 0 ||
-            rt_w != bb_w || rt_h != bb_h || rt_format != bb_fmt_v) {
+        // Resource-handle membership against the cached back-buffer
+        // set ensures we only fire on the thing that actually gets
+        // presented.
+        if (!::shadingway::domain::publishing_service().is_back_buffer(src_res.handle)) {
             skipped_wrong_target_.fetch_add(1, std::memory_order_relaxed);
             const uint64_t packed = (uint64_t(rt_w) << 32) | uint64_t(rt_h);
             last_skipped_wh_.store(packed, std::memory_order_release);

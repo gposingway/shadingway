@@ -86,19 +86,24 @@ public:
     // (single virtual call). Called once per present from reshade_bridge.
     void refresh_backbuffer_size();
 
-    // Read accessors for the cached swap-chain dimensions + format.
-    // Used by UiBypassService to reject UI draws whose RT 0 isn't the
-    // actual back buffer (preventing render_effects from firing on
-    // off-format intermediates — e.g. an R8_UNORM mask buffer at
-    // backbuffer dimensions, which we observed firing in Gridania at
-    // v0.30.23). Returns 0 / format::unknown until the first present
-    // settles.
+    // Read accessors for the cached swap-chain state. Dimensions and
+    // format stay around as informational diagnostics; the load-
+    // bearing gate for UiBypassService is is_back_buffer(handle) —
+    // resource-handle equality is HDR-proof (format/dims can collide
+    // between back buffer and HDR intermediates that happen to use
+    // the same RGBA16F shape).
     uint32_t backbuffer_width()  const { return backbuffer_width_.load(std::memory_order_acquire); }
     uint32_t backbuffer_height() const { return backbuffer_height_.load(std::memory_order_acquire); }
     reshade::api::format backbuffer_format() const {
         return static_cast<reshade::api::format>(
             backbuffer_format_.load(std::memory_order_acquire));
     }
+
+    // True iff `handle` matches any of the swap chain's back-buffer
+    // resource handles cached at the most recent present. Cost: up to
+    // kMaxBackBuffers atomic loads (typically 2-3 — DXGI flip-discard
+    // double/triple buffering). Lock-free.
+    bool is_back_buffer(uint64_t handle) const;
 
     // Set the cached publishing-mode mirror. Called from
     // composition::apply_publishing_mode whenever the session-level
@@ -234,6 +239,13 @@ private:
     // cleanly. Cached alongside dimensions; refreshed once per
     // present. format::unknown == 0.
     std::atomic<uint32_t>                           backbuffer_format_ {0};
+
+    // Swap chain back-buffer resource handles. DXGI flip-discard
+    // typically uses 2-3 buffers; 4 covers triple buffering plus
+    // headroom. Refreshed once per present alongside dims/format.
+    static constexpr std::size_t                    kMaxBackBuffers = 4;
+    std::atomic<uint64_t>                           backbuffer_handles_[kMaxBackBuffers]{};
+    std::atomic<uint32_t>                           backbuffer_count_  {0};
     std::atomic<uint64_t>                           skipped_size_mismatch_  {0};
     std::atomic<uint64_t>                           skipped_shape_mismatch_ {0};
 
