@@ -41,7 +41,7 @@ namespace shadingway::ui {
 
 namespace {
 
-constexpr const char* kVersion = "0.30.33.0";
+constexpr const char* kVersion = "0.30.34.0";
 
 // Palette mirrors v0.22's overlay_style + tweaks. Master toggle uses
 // red/green; everything else uses green/amber/dim for status.

@@ -117,21 +117,26 @@ void UiBypassService::trigger_pre_draw(reshade::api::command_list* cmd_list,
 
     // Emit into the generic event ring. Dedup key collapses repeated
     // (sha, decision) within the same frame so FFXIV's ~256 UI draws
-    // per frame don't drown the cross-frame history.
+    // per frame don't drown the cross-frame history. Whole block is
+    // gated by SHADINGWAY_DIAG — the per-draw to_hex + JSON build was
+    // observably the dominant cost at FFXIV draw rates.
+#if SHADINGWAY_DIAG
     uint64_t sha_prefix8 = 0;
     for (int i = 0; i < 8; ++i)
         sha_prefix8 = (sha_prefix8 << 8) | sha[i];
     const uint64_t dedup_key =
         sha_prefix8 ^ (static_cast<uint64_t>(decision) * 0x9E3779B97F4A7C15ULL);
 
-    ::shadingway::observe::emit(current_frame, "ui_bypass", dedup_key, {
-        {"pipeline_handle", ps_handle},
-        {"sha256",          ::shadingway::pipeline::to_hex(sha)},
-        {"rt_width",        rt_w},
-        {"rt_height",       rt_h},
-        {"rt_format",       rt_format},
-        {"decision",        decision_name(decision)},
-    });
+    SW_OBSERVE_EMIT(current_frame, "ui_bypass", dedup_key,
+        (nlohmann::json{
+            {"pipeline_handle", ps_handle},
+            {"sha256",          ::shadingway::pipeline::to_hex(sha)},
+            {"rt_width",        rt_w},
+            {"rt_height",       rt_h},
+            {"rt_format",       rt_format},
+            {"decision",        decision_name(decision)},
+        }));
+#endif
 }
 
 UiBypassService::Stats UiBypassService::stats() const {

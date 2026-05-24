@@ -324,15 +324,19 @@ void PublishingService::observe_draw(reshade::api::command_list* cmd_list,
     const auto mode = publishing_mode_mirror_.load(std::memory_order_acquire);
     if (mode == PublishingMode::Disabled) return;
 
+#if SHADINGWAY_DIAG
     const uint64_t frame = ::shadingway::infra::current_frame();
     const std::string source_group_name = group_name(current_group);
+#endif
 
     auto emit_capture = [&](const SemanticEntry& e,
                             const std::string& decision,
                             uint32_t rt_w, uint32_t rt_h, uint32_t rt_format) {
+#if SHADINGWAY_DIAG
         const uint64_t decision_tag = fnv1a_string(decision);
-        ::shadingway::observe::emit(frame, "publishing_capture",
-            publishing_dedup_key(e.name, source_sha, decision_tag), {
+        SW_OBSERVE_EMIT(frame, "publishing_capture",
+            publishing_dedup_key(e.name, source_sha, decision_tag),
+            (nlohmann::json{
                 {"semantic",        e.name},
                 {"source_group",    source_group_name},
                 {"source_sha",      ::shadingway::pipeline::to_hex(source_sha)},
@@ -342,7 +346,11 @@ void PublishingService::observe_draw(reshade::api::command_list* cmd_list,
                 {"rt_height",       rt_h},
                 {"rt_format",       rt_format},
                 {"decision",        decision},
-            });
+            }));
+#else
+        (void)e; (void)decision;
+        (void)rt_w; (void)rt_h; (void)rt_format;
+#endif
     };
 
     // Locate entries whose group matches and rt_index is in range.
@@ -477,13 +485,17 @@ void PublishingService::observe_dispatch(reshade::api::command_list* cmd_list,
         }
     }
 
+#if SHADINGWAY_DIAG
     const uint64_t cs_frame = ::shadingway::infra::current_frame();
     const std::string cs_group_name = group_name(current_group);
+#endif
     auto emit_dispatch = [&](const SemanticEntry& e, const std::string& decision,
                              uint32_t rt_w, uint32_t rt_h, uint32_t rt_format) {
+#if SHADINGWAY_DIAG
         const uint64_t decision_tag = fnv1a_string(decision);
-        ::shadingway::observe::emit(cs_frame, "publishing_capture",
-            publishing_dedup_key(e.name, source_sha, decision_tag), {
+        SW_OBSERVE_EMIT(cs_frame, "publishing_capture",
+            publishing_dedup_key(e.name, source_sha, decision_tag),
+            (nlohmann::json{
                 {"semantic",        e.name},
                 {"source_group",    cs_group_name},
                 {"source_sha",      ::shadingway::pipeline::to_hex(source_sha)},
@@ -493,7 +505,11 @@ void PublishingService::observe_dispatch(reshade::api::command_list* cmd_list,
                 {"rt_height",       rt_h},
                 {"rt_format",       rt_format},
                 {"decision",        decision},
-            });
+            }));
+#else
+        (void)e; (void)decision;
+        (void)rt_w; (void)rt_h; (void)rt_format;
+#endif
     };
 
     for (const auto& e : table_) {

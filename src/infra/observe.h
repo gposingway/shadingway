@@ -12,8 +12,8 @@
 // required code + rebuild + relaunch for each new question. This
 // layer makes instrumentation a one-liner:
 //
-//   shadingway::observe::emit(current_frame, "publishing_capture",
-//       dedup_key, {{"semantic","DECALS"}, {"sha","abc..."}, ...});
+//   SW_OBSERVE_EMIT(current_frame, "publishing_capture", dedup_key,
+//       (nlohmann::json{{"semantic","DECALS"}, {"sha","abc..."}}));
 //
 // Per-frame dedup is opaque — caller passes any uint64_t key; events
 // with the same key within one frame collapse to one entry. Pass 0
@@ -22,6 +22,19 @@
 // Stored as `events` source for /api/v1/query. The category field
 // goes top-level (alongside frame/timestamp_us) so queries filter
 // with the same predicate syntax as other sources.
+//
+// ─────────────────────────────────────────────────────────────────────
+// Diagnostic gating (v0.30.34)
+// ─────────────────────────────────────────────────────────────────────
+// All per-draw emit() calls go through the SW_OBSERVE_EMIT macro,
+// which compiles to ((void)0) when SHADINGWAY_DIAG is 0. The whole
+// payload expression — including nlohmann::json construction,
+// to_hex() conversions, std::string copies — is dropped from the
+// release binary, eliminating the per-draw heap-allocation storm
+// that was costing ~55fps in FFXIV's busy scenes.
+//
+// Release build: SHADINGWAY_DIAG=0 (production fast path)
+// Debug build:   SHADINGWAY_DIAG=1 (full observation ring)
 
 #pragma once
 
@@ -30,6 +43,19 @@
 #include <cstdint>
 #include <string>
 #include <vector>
+
+#ifndef SHADINGWAY_DIAG
+#define SHADINGWAY_DIAG 0
+#endif
+
+#if SHADINGWAY_DIAG
+  #define SW_OBSERVE_EMIT(frame, category, dedup_key, payload_expr) \
+      ::shadingway::observe::emit((frame), (category), (dedup_key), \
+                                   (payload_expr))
+#else
+  #define SW_OBSERVE_EMIT(frame, category, dedup_key, payload_expr) \
+      ((void)0)
+#endif
 
 namespace shadingway::observe {
 
