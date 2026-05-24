@@ -7,8 +7,6 @@
 #include "../infra/logging.h"
 #include "publishing_service.h"
 
-#include <algorithm>
-
 namespace shadingway::domain {
 
 const char* UiBypassService::decision_name(Decision d) {
@@ -31,18 +29,27 @@ void UiBypassService::on_destroy_runtime(reshade::api::effect_runtime* /*rt*/) {
     runtime_.store(nullptr, std::memory_order_release);
     last_trigger_frame_.store(0, std::memory_order_release);
     std::lock_guard lock(ring_mutex_);
-    working_digest_       = FrameDigest{};
-    working_digest_valid_ = false;
+    frame_dedup_keys_.clear();
+    frame_dedup_frame_ = 0;
     ::shadingway::logging::info("ui_bypass: runtime released");
 }
 
-void UiBypassService::flush_digest_unlocked() {
-    if (!working_digest_valid_) return;
-    ring_[ring_head_] = working_digest_;
+void UiBypassService::push_observation_unlocked(const Observation& obs) {
+    // Per-frame dedup by (sha first-8-bytes, decision). Multiple
+    // identical events within a frame collapse to one ring entry.
+    if (obs.frame != frame_dedup_frame_) {
+        frame_dedup_keys_.clear();
+        frame_dedup_frame_ = obs.frame;
+    }
+    uint64_t sha_prefix8 = 0;
+    for (int i = 0; i < 8; ++i)
+        sha_prefix8 = (sha_prefix8 << 8) | obs.sha[i];
+    const uint64_t key = (sha_prefix8 & ~0xFFull) | static_cast<uint64_t>(obs.decision);
+    if (!frame_dedup_keys_.insert(key).second) return;  // duplicate
+
+    ring_[ring_head_] = obs;
     ring_head_ = (ring_head_ + 1) % kRingCapacity;
     if (ring_count_ < kRingCapacity) ++ring_count_;
-    working_digest_       = FrameDigest{};
-    working_digest_valid_ = false;
 }
 
 void UiBypassService::trigger_pre_draw(reshade::api::command_list* cmd_list,
@@ -54,8 +61,6 @@ void UiBypassService::trigger_pre_draw(reshade::api::command_list* cmd_list,
                                        uint64_t current_frame) {
     if (group != ShaderGroup::UI) return;
 
-    // Pre-compute decision + target geometry. We'll merge into the
-    // per-frame digest at the end.
     Decision decision  = Decision::SkippedDisabled;
     uint32_t rt_w      = 0;
     uint32_t rt_h      = 0;
@@ -84,26 +89,12 @@ void UiBypassService::trigger_pre_draw(reshade::api::command_list* cmd_list,
         rt_h      = src_desc.texture.height;
         rt_format = static_cast<uint32_t>(src_desc.texture.format);
 
-        // Resolution + colour-target gate. The bound RT must be at
-        // backbuffer dimensions AND in a format that has at least
-        // RGB channels (so render_effects has something to write
-        // colour into).
-        //
-        // We can't just require an exact backbuffer-format match: live
-        // observation showed the working case fires on
-        // R8G8B8A8_UNORM (format 28), but the actual swap-chain back
-        // buffer is typically B8G8R8A8_UNORM (87). Effects propagate
-        // through the RGBA8 intermediate fine.
-        //
-        // We DO need to reject single-channel formats (R8_UNORM mask
-        // buffers / luminance / occlusion) at backbuffer res — that's
-        // the bug case we observed in Gridania (format 61).
+        // Resolution + colour-target gate.
         const auto bb_w = ::shadingway::domain::publishing_service().backbuffer_width();
         const auto bb_h = ::shadingway::domain::publishing_service().backbuffer_height();
         const auto is_colour_target = [](uint32_t f) {
             using F = reshade::api::format;
             switch (static_cast<F>(f)) {
-                // 8-bit RGBA variants
                 case F::r8g8b8a8_typeless:
                 case F::r8g8b8a8_unorm:
                 case F::r8g8b8a8_unorm_srgb:
@@ -116,20 +107,16 @@ void UiBypassService::trigger_pre_draw(reshade::api::command_list* cmd_list,
                 case F::b8g8r8x8_typeless:
                 case F::b8g8r8x8_unorm:
                 case F::b8g8r8x8_unorm_srgb:
-                // 10-bit packed
                 case F::r10g10b10a2_typeless:
                 case F::r10g10b10a2_unorm:
                 case F::r10g10b10a2_uint:
-                // 11/10 float HDR
                 case F::r11g11b10_float:
-                // 16-bit RGBA variants
                 case F::r16g16b16a16_typeless:
                 case F::r16g16b16a16_unorm:
                 case F::r16g16b16a16_snorm:
                 case F::r16g16b16a16_uint:
                 case F::r16g16b16a16_sint:
                 case F::r16g16b16a16_float:
-                // 32-bit float colour
                 case F::r32g32b32_typeless:
                 case F::r32g32b32_float:
                 case F::r32g32b32_uint:
@@ -149,6 +136,7 @@ void UiBypassService::trigger_pre_draw(reshade::api::command_list* cmd_list,
             skipped_wrong_target_.fetch_add(1, std::memory_order_relaxed);
             const uint64_t packed = (uint64_t(rt_w) << 32) | uint64_t(rt_h);
             last_skipped_wh_.store(packed, std::memory_order_release);
+            last_skipped_format_.store(rt_format, std::memory_order_release);
             decision = Decision::SkippedWrongTarget;
             break;
         }
@@ -168,37 +156,20 @@ void UiBypassService::trigger_pre_draw(reshade::api::command_list* cmd_list,
         triggers_total_.fetch_add(1, std::memory_order_relaxed);
         const uint64_t packed = (uint64_t(rt_w) << 32) | uint64_t(rt_h);
         last_target_wh_.store(packed, std::memory_order_release);
+        last_target_format_.store(rt_format, std::memory_order_release);
         decision = Decision::Fired;
     } while (false);
 
-    // Update the per-frame digest under the ring mutex. Render thread
-    // only path so the mutex is uncontested in steady state.
-    {
-        std::lock_guard lock(ring_mutex_);
-        if (!working_digest_valid_ || working_digest_.frame != current_frame) {
-            // Frame boundary — flush previous frame's accumulator into
-            // the ring and start a new one whose FIRST observation is
-            // the one we just made.
-            flush_digest_unlocked();
-            working_digest_.frame                 = current_frame;
-            working_digest_.first_pipeline_handle = ps_handle;
-            working_digest_.first_sha             = sha;
-            working_digest_.first_rt_width        = rt_w;
-            working_digest_.first_rt_height       = rt_h;
-            working_digest_.first_rt_format       = rt_format;
-            working_digest_.first_decision        = decision;
-            working_digest_valid_                 = true;
-        }
-        // Always tally.
-        ++working_digest_.total;
-        switch (decision) {
-            case Decision::Fired:               ++working_digest_.fired; break;
-            case Decision::SkippedWrongTarget:  ++working_digest_.wrong_target; break;
-            case Decision::SkippedAlreadyFired: ++working_digest_.already_fired; break;
-            case Decision::SkippedNoTarget:     ++working_digest_.no_target; break;
-            case Decision::SkippedDisabled:     ++working_digest_.disabled; break;
-        }
-    }
+    Observation obs;
+    obs.frame           = current_frame;
+    obs.pipeline_handle = ps_handle;
+    obs.sha             = sha;
+    obs.rt_width        = rt_w;
+    obs.rt_height       = rt_h;
+    obs.rt_format       = rt_format;
+    obs.decision        = decision;
+    std::lock_guard lock(ring_mutex_);
+    push_observation_unlocked(obs);
 }
 
 UiBypassService::Stats UiBypassService::stats() const {
@@ -210,44 +181,24 @@ UiBypassService::Stats UiBypassService::stats() const {
     const auto last_wh      = last_target_wh_.load(std::memory_order_acquire);
     s.last_target_width     = static_cast<uint32_t>(last_wh >> 32);
     s.last_target_height    = static_cast<uint32_t>(last_wh & 0xFFFFFFFFu);
+    s.last_target_format    = last_target_format_.load(std::memory_order_acquire);
     s.skipped_wrong_target  = skipped_wrong_target_.load(std::memory_order_acquire);
     const auto skip_wh      = last_skipped_wh_.load(std::memory_order_acquire);
     s.last_skipped_width    = static_cast<uint32_t>(skip_wh >> 32);
     s.last_skipped_height   = static_cast<uint32_t>(skip_wh & 0xFFFFFFFFu);
+    s.last_skipped_format   = last_skipped_format_.load(std::memory_order_acquire);
     return s;
 }
 
-std::vector<UiBypassService::FrameDigest>
-UiBypassService::query_digests(const DigestQuery& q) const {
-    std::vector<FrameDigest> all;
-    {
-        std::lock_guard lock(ring_mutex_);
-        all.reserve(ring_count_ + 1);
-        // Walk oldest → newest from the ring.
-        const std::size_t start = (ring_count_ < kRingCapacity) ? 0 : ring_head_;
-        for (std::size_t i = 0; i < ring_count_; ++i) {
-            const std::size_t idx = (start + i) % kRingCapacity;
-            all.push_back(ring_[idx]);
-        }
-        // Include the in-flight working digest too — useful when the
-        // user is debugging the current frame.
-        if (working_digest_valid_) all.push_back(working_digest_);
-    }
-
-    // Filter and reverse to most-recent-first.
-    std::vector<FrameDigest> out;
-    out.reserve(all.size());
-    for (auto it = all.rbegin(); it != all.rend(); ++it) {
-        const auto& d = *it;
-        if (d.frame < q.since_frame) continue;
-        if (d.frame > q.until_frame) continue;
-        if (q.format_filter != 0 && d.first_rt_format != q.format_filter) continue;
-        if (!q.first_decision_in.empty()) {
-            if (std::find(q.first_decision_in.begin(), q.first_decision_in.end(),
-                          d.first_decision) == q.first_decision_in.end()) continue;
-        }
-        out.push_back(d);
-        if (out.size() >= q.limit) break;
+std::vector<UiBypassService::Observation>
+UiBypassService::all_observations() const {
+    std::vector<Observation> out;
+    std::lock_guard lock(ring_mutex_);
+    out.reserve(ring_count_);
+    const std::size_t start = (ring_count_ < kRingCapacity) ? 0 : ring_head_;
+    for (std::size_t i = 0; i < ring_count_; ++i) {
+        const std::size_t idx = (start + i) % kRingCapacity;
+        out.push_back(ring_[idx]);
     }
     return out;
 }

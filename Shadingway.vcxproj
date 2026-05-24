@@ -177,6 +177,7 @@
   <ItemGroup>
     <ClInclude Include="src\composition.h" />
     <ClInclude Include="src\framework.h" />
+    <ClInclude Include="src\api\query_engine.h" />
     <ClInclude Include="src\api\server.h" />
     <ClInclude Include="src\pch.h" />
     <ClInclude Include="src\domain\classification_service.h" />
@@ -204,6 +205,7 @@
   </ItemGroup>
   <ItemGroup>
     <ClCompile Include="src\main.cpp" />
+    <ClCompile Include="src\api\query_engine.cpp" />
     <ClCompile Include="src\api\server.cpp" />
     <ClCompile Include="src\pch.cpp">
       <PrecompiledHeader Condition="'$(Configuration)|$(Platform)'=='Debug|x64'">Create</PrecompiledHeader>

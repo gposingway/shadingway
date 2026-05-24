@@ -15,6 +15,7 @@
 #include "../domain/shader.h"
 #include "../domain/surface.h"
 #include "../domain/ui_bypass_service.h"
+#include "query_engine.h"
 #include "../infra/dxbc.h"
 #include "../infra/dxbc_rdef.h"
 #include "../infra/logging.h"
@@ -732,7 +733,10 @@ void register_routes(httplib::Server& svr) {
     // Reports whether render_effects is being fired before the first
     // UI draw of each frame (so post-processing doesn't blur the HUD).
     // GET is purely diagnostic; the on/off toggle lives on
-    // Configuration.ui_bypass_enabled (PUT /api/v1/config).
+    // Configuration.ui_bypass_enabled (PUT /api/v1/config). For
+    // per-event detail use POST /api/v1/query with
+    // source=ui_bypass_observations — the dedicated /observations
+    // endpoint below was removed in favour of that.
     svr.Get("/api/v1/ui-bypass", [](const httplib::Request&, httplib::Response& res) {
         const auto s = domain::ui_bypass_service().stats();
         send_json(res, {
@@ -742,96 +746,11 @@ void register_routes(httplib::Server& svr) {
             {"last_trigger_frame",   s.last_trigger_frame},
             {"last_target_width",    s.last_target_width},
             {"last_target_height",   s.last_target_height},
+            {"last_target_format",   s.last_target_format},
             {"skipped_wrong_target", s.skipped_wrong_target},
             {"last_skipped_width",   s.last_skipped_width},
             {"last_skipped_height",  s.last_skipped_height},
-        });
-    });
-
-    // Per-frame UI-bypass observation digest. One entry per frame
-    // that saw at least one UI-classified draw; captures the first
-    // draw's identity (sha, pipeline_handle, rt dims/format,
-    // decision) plus per-decision tallies for the whole frame.
-    //
-    // Query params (all optional, AND-ed):
-    //   ?limit=N             default 64, capped at ring capacity (1024)
-    //   ?since_frame=N       frames > N
-    //   ?until_frame=N       frames < N
-    //   ?first_decision=a,b  comma-separated decision names;
-    //                        only frames whose FIRST draw matched
-    //   ?format=N            only frames whose first RT format
-    //                        equals this DXGI format value
-    //
-    // Decision names: fired | skipped_wrong_target |
-    // skipped_already_fired | skipped_no_target | skipped_disabled
-    //
-    // Examples:
-    //   ?first_decision=fired                    when did we fire?
-    //   ?first_decision=skipped_wrong_target     when did we reject?
-    //   ?format=87&first_decision=fired          BGRA8 (canonical) fires
-    //   ?format=28&first_decision=fired          RGBA8 (intermediate) fires
-    //   ?since_frame=11000&limit=5               most recent 5 frames after N
-    svr.Get("/api/v1/ui-bypass/observations",
-            [](const httplib::Request& req, httplib::Response& res) {
-        domain::UiBypassService::DigestQuery q;
-
-        if (req.has_param("limit")) {
-            try { q.limit = std::stoul(req.get_param_value("limit")); } catch (...) {}
-        }
-        if (q.limit == 0)    q.limit = 64;
-        if (q.limit > 1024)  q.limit = 1024;
-
-        if (req.has_param("since_frame")) {
-            try { q.since_frame = std::stoull(req.get_param_value("since_frame")); } catch (...) {}
-        }
-        if (req.has_param("until_frame")) {
-            try { q.until_frame = std::stoull(req.get_param_value("until_frame")); } catch (...) {}
-        }
-        if (req.has_param("format")) {
-            try { q.format_filter = static_cast<uint32_t>(
-                std::stoul(req.get_param_value("format"))); } catch (...) {}
-        }
-        if (req.has_param("first_decision")) {
-            using D = domain::UiBypassService::Decision;
-            const auto csv = req.get_param_value("first_decision");
-            std::size_t start = 0;
-            while (start <= csv.size()) {
-                auto end = csv.find(',', start);
-                if (end == std::string::npos) end = csv.size();
-                const auto tok = csv.substr(start, end - start);
-                if      (tok == "fired")                 q.first_decision_in.push_back(D::Fired);
-                else if (tok == "skipped_wrong_target")  q.first_decision_in.push_back(D::SkippedWrongTarget);
-                else if (tok == "skipped_already_fired") q.first_decision_in.push_back(D::SkippedAlreadyFired);
-                else if (tok == "skipped_no_target")     q.first_decision_in.push_back(D::SkippedNoTarget);
-                else if (tok == "skipped_disabled")      q.first_decision_in.push_back(D::SkippedDisabled);
-                if (end == csv.size()) break;
-                start = end + 1;
-            }
-        }
-
-        const auto digests = domain::ui_bypass_service().query_digests(q);
-
-        nlohmann::json arr = nlohmann::json::array();
-        for (const auto& d : digests) {
-            arr.push_back({
-                {"frame",                  d.frame},
-                {"first_pipeline_handle",  d.first_pipeline_handle},
-                {"first_sha256",           ::shadingway::pipeline::to_hex(d.first_sha)},
-                {"first_rt_width",         d.first_rt_width},
-                {"first_rt_height",        d.first_rt_height},
-                {"first_rt_format",        d.first_rt_format},
-                {"first_decision",         domain::UiBypassService::decision_name(d.first_decision)},
-                {"total",                  d.total},
-                {"fired",                  d.fired},
-                {"wrong_target",           d.wrong_target},
-                {"already_fired",          d.already_fired},
-                {"no_target",              d.no_target},
-                {"disabled",               d.disabled},
-            });
-        }
-        send_json(res, {
-            {"count", arr.size()},
-            {"items", arr},
+            {"last_skipped_format",  s.last_skipped_format},
         });
     });
 
@@ -1353,6 +1272,39 @@ void register_routes(httplib::Server& svr) {
         });
     });
 
+    // ── Generic query engine ──
+    // Compose any filter / sort / aggregate question without an
+    // addon rebuild. See src/api/query_engine.h for the body schema
+    // and supported predicate ops.
+    //
+    //   POST /api/v1/query   body: { source, where, sort, select,
+    //                                limit, aggregate }
+    //   GET  /api/v1/query   lists registered sources
+    svr.Get("/api/v1/query", [](const httplib::Request&, httplib::Response& res) {
+        send_json(res, {
+            {"sources",    shadingway::api::query::registered_sources()},
+            {"predicates", {"eq","ne","lt","lte","gt","gte","in","prefix","contains","truthy","falsy"}},
+            {"aggregates", {"count","sum:<field>","avg:<field>","min:<field>","max:<field>"}},
+            {"example", {
+                {"source", "ui_bypass_observations"},
+                {"where",  {{{"field","decision"},{"op","eq"},{"value","fired"}}}},
+                {"sort",   {{{"field","frame"},{"dir","desc"}}}},
+                {"select", {"frame","sha256","rt_format"}},
+                {"limit",  10},
+            }},
+        });
+    });
+    svr.Post("/api/v1/query", [](const httplib::Request& req, httplib::Response& res) {
+        nlohmann::json body;
+        try { body = nlohmann::json::parse(req.body); }
+        catch (const std::exception& e) {
+            send_error(res, 400, std::string("invalid JSON: ") + e.what()); return;
+        }
+        const auto result = shadingway::api::query::execute(body);
+        if (!result.ok) { send_error(res, result.http_status, result.error); return; }
+        send_json(res, result.body);
+    });
+
     // ── Index ──
     // Self-documenting list of every endpoint we expose. Useful as a
     // smoke test (curl / | jq '.endpoints | length') and as a TOC for
@@ -1384,8 +1336,7 @@ void register_routes(httplib::Server& svr) {
                 "POST   /api/v1/training/run",
                 "POST   /api/v1/publishing/reset",
                 "GET    /api/v1/publishing",
-                "GET    /api/v1/ui-bypass    (toggle via PUT /api/v1/config ui_bypass_enabled)",
-                "GET    /api/v1/ui-bypass/observations[?limit=&since_frame=&until_frame=&first_decision=&format=]  (per-frame digest, filterable)",
+                "GET    /api/v1/ui-bypass    (toggle via PUT /api/v1/config ui_bypass_enabled; events via POST /api/v1/query source=ui_bypass_observations)",
                 "GET    /api/v1/control",
                 "POST   /api/v1/control/enable",
                 "POST   /api/v1/control/disable",
@@ -1397,6 +1348,8 @@ void register_routes(httplib::Server& svr) {
                 "GET    /api/v1/state",
                 "POST   /api/v1/state/persist",
                 "POST   /api/v1/state/reload",
+                "GET    /api/v1/query    (lists sources + supported predicates)",
+                "POST   /api/v1/query    (generic compositional query — see GET for schema)",
             })},
         });
     });
@@ -1404,8 +1357,131 @@ void register_routes(httplib::Server& svr) {
 
 } // namespace
 
+namespace {
+
+// Source providers for the generic /api/v1/query engine. Each yields
+// a flat vector of JSON records that the engine can filter/sort/
+// aggregate over. Add a new entry here to make new state queryable.
+void register_query_sources() {
+    using namespace shadingway::api::query;
+
+    // ── UI bypass observation events (per-draw, dedup'd per frame) ──
+    register_source("ui_bypass_observations", [] {
+        auto obs = domain::ui_bypass_service().all_observations();
+        std::vector<nlohmann::json> out;
+        out.reserve(obs.size());
+        for (const auto& o : obs) {
+            out.push_back({
+                {"frame",           o.frame},
+                {"pipeline_handle", o.pipeline_handle},
+                {"sha256",          ::shadingway::pipeline::to_hex(o.sha)},
+                {"rt_width",        o.rt_width},
+                {"rt_height",       o.rt_height},
+                {"rt_format",       o.rt_format},
+                {"decision",        domain::UiBypassService::decision_name(o.decision)},
+            });
+        }
+        return out;
+    });
+
+    // ── Shaders ── (full repo, flat schema)
+    register_source("shaders", [] {
+        auto shaders = infra::state_repository().list_shaders();
+        std::vector<nlohmann::json> out;
+        out.reserve(shaders.size());
+        for (const auto& s : shaders) {
+            out.push_back({
+                {"sha256",            ::shadingway::pipeline::to_hex(s.id().sha256)},
+                {"crc32",             s.id().crc32},
+                {"is_compute",        s.id().is_compute},
+                {"group",             domain::group_name(s.classification().group)},
+                {"provenance",        domain::provenance_name(s.classification().provenance)},
+                {"confidence",        s.classification().confidence},
+                {"evidence",          s.classification().evidence},
+                {"bytecode_size",     s.features().bytecode_size},
+                {"input_count",       s.features().inputs.size()},
+                {"output_count",      s.features().outputs.size()},
+                {"has_rdef",          s.features().rdef.has_value()},
+                {"bind_count",        s.observation().bind_count},
+                {"first_seen_frame",  s.observation().first_seen_frame},
+                {"last_seen_frame",   s.observation().last_seen_frame},
+            });
+        }
+        return out;
+    });
+
+    // ── Signatures ── (Layer-2 library)
+    register_source("signatures", [] {
+        const auto& lib = domain::classification_service().signature_library();
+        const auto persisted = infra::state_repository().persisted_signatures();
+        std::unordered_set<std::string> persisted_names;
+        for (const auto& s : persisted) persisted_names.insert(s.name);
+
+        std::vector<nlohmann::json> out;
+        out.reserve(lib.size());
+        for (const auto& sig : lib) {
+            out.push_back({
+                {"name",                  sig.name},
+                {"group",                 domain::group_name(sig.group)},
+                {"persisted",             persisted_names.count(sig.name) > 0},
+                {"confidence",            sig.confidence},
+                {"min_bytecode_size",     sig.min_bytecode_size},
+                {"max_bytecode_size",     sig.max_bytecode_size},
+                {"required_output_count", sig.required_outputs.size()},
+                {"required_input_count",  sig.required_inputs.size()},
+                {"rationale",             sig.rationale},
+            });
+        }
+        return out;
+    });
+
+    // ── Surfaces ── (merge Surface aggregate with live publishing snapshots)
+    register_source("surfaces", [] {
+        const auto items = infra::state_repository().list_surfaces();
+        const auto snaps = domain::publishing_service().surface_snapshots();
+        std::vector<nlohmann::json> out;
+        out.reserve(items.size());
+        for (const auto& s : items) {
+            const auto it = snaps.find(s.name());
+            const bool have = it != snaps.end();
+            out.push_back({
+                {"name",                s.name()},
+                {"kind",                domain::surface_kind_name(s.kind())},
+                {"bound",               have ? it->second.bound : false},
+                {"copy_count",          have ? it->second.copy_count : uint64_t{0}},
+                {"last_capture_frame",  have ? it->second.last_capture_frame : uint64_t{0}},
+                {"locked_width",        have ? it->second.locked_width : uint32_t{0}},
+                {"locked_height",       have ? it->second.locked_height : uint32_t{0}},
+                {"locked_format",       have ? it->second.locked_format : uint32_t{0}},
+                {"skipped_shape_mismatch", have ? it->second.skipped_shape_mismatch : uint64_t{0}},
+                {"last_error",          have ? it->second.last_error : std::string{}},
+            });
+        }
+        return out;
+    });
+
+    // ── Logs ── (ring buffer)
+    register_source("logs", [] {
+        auto entries = ::shadingway::logging::recent_logs(512);
+        std::vector<nlohmann::json> out;
+        out.reserve(entries.size());
+        for (const auto& e : entries) {
+            out.push_back({
+                {"seq",          e.seq},
+                {"level",        e.level},
+                {"timestamp_us", e.timestamp_us},
+                {"message",      e.message},
+            });
+        }
+        return out;
+    });
+}
+
+} // namespace
+
 void start() {
     if (g_running.exchange(true, std::memory_order_acq_rel)) return;
+    register_query_sources();
     g_server = std::make_unique<httplib::Server>();
     register_routes(*g_server);
     g_thread = std::thread([] {

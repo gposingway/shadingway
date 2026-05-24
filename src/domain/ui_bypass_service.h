@@ -5,32 +5,22 @@
 // drawn on top. DoF blurs the HUD; bloom bleeds menus; color grading
 // affects on-screen text. The fix: call `runtime->render_effects()`
 // ONCE per frame at the moment the first UI shader is about to draw.
-// ReShade's effects then process the pre-UI image; the UI draws on
-// top, untouched.
 //
 // Field-validated knobs from v0.22:
 //   - Trigger on the UI group (NOT UI_2 — too late in the frame).
 //   - Fire BEFORE the draw is recorded on the cmd_list.
 //   - Target the UI shader's OWN render target slot 0, NOT the back
-//     buffer. FFXIV's subsequent composition lifts our work onto the
-//     back buffer naturally.
-//   - Resolution gate: only fire when RT 0 is at backbuffer res, so
-//     render_effects doesn't latch to a tiny offscreen UI element.
+//     buffer.
+//   - Resolution + colour-target gate: only fire when RT 0 is at
+//     backbuffer dims AND in a colour-capable format (≥3 channels),
+//     so render_effects doesn't latch to a tiny offscreen UI element
+//     or a single-channel mask buffer.
 //
-// Observability — per-frame digest model. Every UI-classified draw
-// updates an accumulator for its frame; the FIRST draw of each frame
-// records the trigger context (sha, rt dims/format, decision) and
-// subsequent draws just bump per-decision tallies. On a frame
-// boundary the digest is flushed into a 1024-entry ring buffer
-// (~17 seconds of history at 60Hz). The query surface
-// (/api/v1/ui-bypass/observations) supports filtering by decision,
-// frame range, format, etc. so we can debug without rebuilding the
-// addon.
-//
-// Cooperative-mode discipline: when REST is detected, default OFF —
-// REST owns the bypass; we don't compete. Configuration.ui_bypass_enabled
-// is the single source of truth; composition::apply_ui_bypass wires it
-// to the atomic flag here and ANDs with the publishing-mode gate.
+// Observability — Observation events with per-frame dedup. Each
+// UI-classified draw produces an event; events are deduped by
+// (sha, decision) within a frame so the ring doesn't flood from
+// ~256 UI draws/frame in FFXIV. The query engine reads the ring
+// generically (see src/api/query_engine.{h,cpp}).
 
 #pragma once
 
@@ -43,6 +33,7 @@
 #include <atomic>
 #include <cstdint>
 #include <mutex>
+#include <unordered_set>
 #include <vector>
 
 namespace shadingway::domain {
@@ -55,9 +46,6 @@ public:
     void set_enabled(bool on) { enabled_.store(on, std::memory_order_release); }
     bool enabled() const      { return enabled_.load(std::memory_order_acquire); }
 
-    // Called from reshade_bridge::on_draw on every classified UI draw
-    // BEFORE the draw is recorded onto the cmd_list. Decides whether
-    // to fire render_effects + updates the per-frame digest.
     void trigger_pre_draw(reshade::api::command_list* cmd_list,
                           ShaderGroup group,
                           uint64_t ps_handle,
@@ -68,33 +56,24 @@ public:
 
     enum class Decision : uint8_t {
         Fired               = 0,
-        SkippedWrongTarget  = 1,  // RT 0 not at backbuffer resolution
-        SkippedAlreadyFired = 2,  // gate already fired this frame
-        SkippedNoTarget     = 3,  // RT 0 was null
-        SkippedDisabled     = 4,  // service or runtime not ready
+        SkippedWrongTarget  = 1,
+        SkippedAlreadyFired = 2,
+        SkippedNoTarget     = 3,
+        SkippedDisabled     = 4,
     };
     static const char* decision_name(Decision d);
 
-    // One entry per frame that had at least one UI-classified draw.
-    // Captures the trigger context for the FIRST UI draw + per-decision
-    // tallies for the frame. This is the unit the observation ring
-    // stores and the unit the API returns.
-    struct FrameDigest {
-        uint64_t                              frame                = 0;
-        // First UI-classified draw observed this frame:
-        uint64_t                              first_pipeline_handle = 0;
-        ::shadingway::pipeline::Sha256Digest  first_sha{};
-        uint32_t                              first_rt_width        = 0;
-        uint32_t                              first_rt_height       = 0;
-        uint32_t                              first_rt_format       = 0;
-        Decision                              first_decision        = Decision::SkippedDisabled;
-        // Per-frame decision tallies:
-        uint32_t                              total                 = 0;
-        uint32_t                              fired                 = 0;
-        uint32_t                              wrong_target          = 0;
-        uint32_t                              already_fired         = 0;
-        uint32_t                              no_target             = 0;
-        uint32_t                              disabled              = 0;
+    // Single observation event. Captured per UI-classified draw,
+    // deduped within a frame by (sha, decision) so repeated identical
+    // events from the same frame collapse to one entry.
+    struct Observation {
+        uint64_t                              frame              = 0;
+        uint64_t                              pipeline_handle    = 0;
+        ::shadingway::pipeline::Sha256Digest  sha{};
+        uint32_t                              rt_width           = 0;
+        uint32_t                              rt_height          = 0;
+        uint32_t                              rt_format          = 0;
+        Decision                              decision           = Decision::SkippedDisabled;
     };
 
     struct Stats {
@@ -104,53 +83,43 @@ public:
         uint64_t    last_trigger_frame   = 0;
         uint32_t    last_target_width    = 0;
         uint32_t    last_target_height   = 0;
+        uint32_t    last_target_format   = 0;
         uint64_t    skipped_wrong_target = 0;
         uint32_t    last_skipped_width   = 0;
         uint32_t    last_skipped_height  = 0;
+        uint32_t    last_skipped_format  = 0;
     };
     Stats stats() const;
 
-    // Query parameters for the observation endpoint — filtered at read
-    // time so different debugging questions don't require rebuilding
-    // the capture path. All filters are AND-ed.
-    struct DigestQuery {
-        std::size_t      limit            = 64;
-        // Inclusive bounds on the frame field. 0 = no lower bound,
-        // UINT64_MAX = no upper bound.
-        uint64_t         since_frame      = 0;
-        uint64_t         until_frame      = UINT64_MAX;
-        // If set (non-empty), only frames whose first_decision is in
-        // the set are returned. Empty = all decisions.
-        std::vector<Decision> first_decision_in;
-        // If set (non-zero), only frames whose first_rt_format equals
-        // this value are returned.
-        uint32_t         format_filter    = 0;
-    };
-    std::vector<FrameDigest> query_digests(const DigestQuery& q) const;
+    // Returns a copy of all observations in the ring (oldest first).
+    // The query_engine source provider walks this for the
+    // "ui_bypass_observations" table.
+    std::vector<Observation> all_observations() const;
 
 private:
-    static constexpr std::size_t kRingCapacity = 1024;  // ~17 s at 60 Hz
+    static constexpr std::size_t kRingCapacity = 4096;  // ~hundreds of frames at 5-10 events/frame after dedup
 
-    void flush_digest_unlocked();  // moves working_digest_ → ring_
+    void push_observation_unlocked(const Observation& obs);
 
     std::atomic<bool>                                enabled_{false};
     std::atomic<reshade::api::effect_runtime*>       runtime_{nullptr};
     std::atomic<uint64_t>                            last_trigger_frame_{0};
     std::atomic<uint64_t>                            triggers_total_{0};
     std::atomic<uint64_t>                            last_target_wh_{0};
+    std::atomic<uint32_t>                            last_target_format_{0};
     std::atomic<uint64_t>                            skipped_wrong_target_{0};
     std::atomic<uint64_t>                            last_skipped_wh_{0};
+    std::atomic<uint32_t>                            last_skipped_format_{0};
 
-    // Per-frame digest accumulator + ring. Both guarded by ring_mutex_.
-    // working_digest_ is mutated on the render thread on every UI draw;
-    // when current_frame != working_digest_.frame we push the old one
-    // into the ring and reset.
     mutable std::mutex                               ring_mutex_;
-    FrameDigest                                      working_digest_{};
-    bool                                             working_digest_valid_ = false;
-    std::array<FrameDigest, kRingCapacity>           ring_{};
+    std::array<Observation, kRingCapacity>           ring_{};
     std::size_t                                      ring_head_  = 0;
     std::size_t                                      ring_count_ = 0;
+    // Per-frame dedup key set. Cleared on frame boundary. Key is
+    // (sha first-8-bytes << 8) | decision_byte. Bounds ring growth
+    // from FFXIV's ~256 UI draws/frame down to ~5-10 unique events.
+    std::unordered_set<uint64_t>                     frame_dedup_keys_;
+    uint64_t                                         frame_dedup_frame_ = 0;
 };
 
 UiBypassService& ui_bypass_service();
