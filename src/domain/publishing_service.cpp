@@ -554,6 +554,51 @@ bool PublishingService::request_reload_effects() {
     return true;
 }
 
+bool PublishingService::reset_one(const std::string& semantic_name) {
+    auto* rt = runtime_.load(std::memory_order_acquire);
+    std::lock_guard lock(mutex_);
+    auto it = owned_.find(semantic_name);
+    if (it == owned_.end()) return false;
+    if (it->second.bound && rt != nullptr) {
+        rt->update_texture_bindings(semantic_name.c_str(), {0}, {0});
+    }
+    release_owned_unlocked(it->second);
+    ::shadingway::infra::state_repository().mutate_surface(semantic_name,
+        [](Surface& s) { s.set_unbound(); });
+    return true;
+}
+
+bool PublishingService::override_semantic(const std::string& semantic_name,
+                                          const SemanticOverride& ov) {
+    std::lock_guard lock(mutex_);
+    for (auto& e : table_) {
+        if (e.name != semantic_name) continue;
+        if (ov.source_group)     e.source_group     = *ov.source_group;
+        if (ov.rt_index)         e.rt_index         = *ov.rt_index;
+        if (ov.cs_uav_slot)      e.cs_uav_slot      = *ov.cs_uav_slot;
+        if (ov.preferred_format) e.preferred_format = *ov.preferred_format;
+        return true;
+    }
+    return false;
+}
+
+std::vector<PublishingService::SemanticEntryView>
+PublishingService::semantic_table() const {
+    std::vector<SemanticEntryView> out;
+    std::lock_guard lock(mutex_);
+    out.reserve(table_.size());
+    for (const auto& e : table_) {
+        out.push_back({
+            e.name,
+            group_name(e.source_group),
+            e.rt_index,
+            e.cs_uav_slot,
+            static_cast<uint32_t>(e.preferred_format),
+        });
+    }
+    return out;
+}
+
 bool PublishingService::is_back_buffer(uint64_t handle) const {
     if (handle == 0) return false;
     const uint32_t count = backbuffer_count_.load(std::memory_order_acquire);

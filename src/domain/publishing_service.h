@@ -34,9 +34,11 @@
 
 #include <atomic>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <string>
 #include <unordered_map>
+#include <vector>
 
 namespace shadingway::domain {
 
@@ -121,6 +123,41 @@ public:
     // /api/v1/publishing/reset to recover from a stale surface state.
     // Returns the number of surfaces that were unbound.
     std::size_t reset_all();
+
+    // Same as reset_all but for a single semantic. Used after a live
+    // override of the semantic table so the surface re-locks against
+    // the new target on the next valid observe. Returns false if the
+    // semantic name doesn't exist.
+    bool reset_one(const std::string& semantic_name);
+
+    // Live override of a semantic table entry. Any non-nullopt field
+    // replaces the corresponding field on the matching entry. Returns
+    // false if no entry matches `semantic_name`. The caller is
+    // expected to also call reset_one(semantic_name) so the surface
+    // re-locks against the new target on the next valid observe.
+    //
+    // Powers POST /api/v1/publishing/semantic — live tuning of which
+    // group / RT slot / format each surface captures from, with no
+    // rebuild. Bring an in-game probe up, twiddle the override, watch
+    // the texture change.
+    struct SemanticOverride {
+        std::optional<ShaderGroup>           source_group;
+        std::optional<int>                   rt_index;          // -1 = clear (don't use pixel path)
+        std::optional<int>                   cs_uav_slot;       // -1 = clear (don't use compute path)
+        std::optional<reshade::api::format>  preferred_format;  // unknown = clear (any format ok)
+    };
+    bool override_semantic(const std::string& semantic_name,
+                           const SemanticOverride& ov);
+
+    // Returns a copy of the current semantic table (for the API GET).
+    struct SemanticEntryView {
+        std::string  name;
+        std::string  source_group;
+        int          rt_index;
+        int          cs_uav_slot;
+        uint32_t     preferred_format;  // 0 = unknown / any
+    };
+    std::vector<SemanticEntryView> semantic_table() const;
 
     // Ask ReShade to recompile every effect on the next frame. Cheap
     // borrow of our cached runtime handle for /api/v1/control/

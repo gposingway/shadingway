@@ -730,6 +730,94 @@ void register_routes(httplib::Server& svr) {
         send_json(res, {{"unbound", unbound}});
     });
 
+    // Live read of the semantic table. Shows what each surface is
+    // currently configured to capture from (group + slot + format).
+    svr.Get("/api/v1/publishing/semantic",
+            [](const httplib::Request&, httplib::Response& res) {
+        const auto items = domain::publishing_service().semantic_table();
+        nlohmann::json arr = nlohmann::json::array();
+        for (const auto& e : items) {
+            arr.push_back({
+                {"name",             e.name},
+                {"source_group",     e.source_group},
+                {"rt_index",         e.rt_index},
+                {"cs_uav_slot",      e.cs_uav_slot},
+                {"preferred_format", e.preferred_format},
+            });
+        }
+        send_json(res, {{"items", arr}});
+    });
+
+    // Live override of a semantic table entry. POST a partial JSON
+    // body — only present fields are changed. Auto-resets the
+    // surface so it re-locks on the next valid observe.
+    //
+    //   POST /api/v1/publishing/semantic
+    //   {
+    //     "name":             "NORMALS",
+    //     "source_group":     "Normals",       // optional
+    //     "rt_index":         4,               // optional (-1 = no pixel path)
+    //     "cs_uav_slot":      -1,              // optional (-1 = no compute path)
+    //     "preferred_format": 10               // optional (0 = any; DXGI numeric)
+    //   }
+    //
+    // Designed for live debugging — change which RT slot or format
+    // a surface captures from, hit the probe shader, see the result,
+    // iterate. No rebuilds.
+    svr.Post("/api/v1/publishing/semantic",
+             [](const httplib::Request& req, httplib::Response& res) {
+        nlohmann::json body;
+        try { body = nlohmann::json::parse(req.body); }
+        catch (const std::exception& e) {
+            send_error(res, 400, std::string("invalid JSON: ") + e.what()); return;
+        }
+        if (!body.is_object() || !body.contains("name") || !body["name"].is_string()) {
+            send_error(res, 400, "body must include {\"name\":\"<semantic>\"}"); return;
+        }
+        const auto name = body["name"].get<std::string>();
+
+        domain::PublishingService::SemanticOverride ov;
+        if (body.contains("source_group") && body["source_group"].is_string()) {
+            const auto g = domain::parse_group(body["source_group"].get<std::string>());
+            if (!g.has_value()) {
+                send_error(res, 400, "unknown source_group"); return;
+            }
+            ov.source_group = *g;
+        }
+        if (body.contains("rt_index") && body["rt_index"].is_number_integer())
+            ov.rt_index = body["rt_index"].get<int>();
+        if (body.contains("cs_uav_slot") && body["cs_uav_slot"].is_number_integer())
+            ov.cs_uav_slot = body["cs_uav_slot"].get<int>();
+        if (body.contains("preferred_format") && body["preferred_format"].is_number_integer())
+            ov.preferred_format =
+                static_cast<reshade::api::format>(body["preferred_format"].get<uint32_t>());
+
+        if (!domain::publishing_service().override_semantic(name, ov)) {
+            send_error(res, 404, "no semantic with that name"); return;
+        }
+        const bool unbound = domain::publishing_service().reset_one(name);
+
+        // Return the post-override view of this entry so caller sees
+        // what's now in effect.
+        const auto items = domain::publishing_service().semantic_table();
+        nlohmann::json updated = nlohmann::json::object();
+        for (const auto& e : items) if (e.name == name) {
+            updated = {
+                {"name",             e.name},
+                {"source_group",     e.source_group},
+                {"rt_index",         e.rt_index},
+                {"cs_uav_slot",      e.cs_uav_slot},
+                {"preferred_format", e.preferred_format},
+            };
+            break;
+        }
+        send_json(res, {
+            {"updated",       updated},
+            {"surface_reset", unbound},
+            {"note",          "Surface re-locks on the next observe matching the new override."},
+        });
+    });
+
     // ── UI bypass ──
     // Reports whether render_effects is being fired before the first
     // UI draw of each frame (so post-processing doesn't blur the HUD).
@@ -1425,6 +1513,8 @@ void register_routes(httplib::Server& svr) {
                 "POST   /api/v1/training/run",
                 "POST   /api/v1/publishing/reset",
                 "GET    /api/v1/publishing",
+                "GET    /api/v1/publishing/semantic    (current semantic table)",
+                "POST   /api/v1/publishing/semantic    (live override: name + any of source_group/rt_index/cs_uav_slot/preferred_format)",
                 "GET    /api/v1/ui-bypass    (toggle via PUT /api/v1/config ui_bypass_enabled; events via POST /api/v1/query source=ui_bypass_observations)",
                 "GET    /api/v1/control",
                 "POST   /api/v1/control/enable",
