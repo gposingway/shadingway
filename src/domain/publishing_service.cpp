@@ -60,21 +60,36 @@ uint64_t publishing_dedup_key(const std::string& semantic,
 std::vector<PublishingService::SemanticEntry>
 PublishingService::default_semantic_table() {
     using F = reshade::api::format;
-    // Formats per v0.22's research doc + live observation on FFXIV 7.5:
-    //   The canonical Normals / DecalNormals 5-RT MRT pass writes
-    //   (0, BGRA8, 3840x2160) (1, BGRA8) (2, BGRA8) (3, RGBA16F) (4, BGRA8).
-    //   MotionVectors compute writes RG16F to its UAV.
+    // Layout discovered live on FFXIV 7.5 via the v0.30.32 semantic-
+    // override endpoint + visual probe. All pixel-path semantics
+    // come from the DecalNormals 5-RT MRT pass:
     //
-    // Specifying these here is what stops an over-permissive Layer-2
-    // signature from locking NORMALS to whichever RGBA16F-RT0 draw
-    // happens to fire first (e.g. a depth-prepass-shaped pass).
+    //   (0, BGRA8) decal overlays      → DECALS
+    //   (1, BGRA8) packed material     → MATERIAL
+    //   (2, BGRA8) dynamic albedo      → ALBEDO
+    //   (3, RGBA16F) detail mask       → (unmapped; emissive/highlight)
+    //   (4, BGRA8) world-space normals → NORMALS
+    //
+    // The pre-7.5 hypothesis (NORMALS+MATERIAL from a SEPARATE dual-RT
+    // "Normals group" pass) doesn't hold in current FFXIV — the Layer-2
+    // "dual-RT pixel shader" signature catches HDR scene-color writers,
+    // not g-buffer writers. The 5-RT DecalNormals pass IS the canonical
+    // g-buffer write here. v0.22's research doc had the slot map right
+    // (kept in repo at docs/research/albedo-mrt-mapping.md).
     return {
         // {name, group, rt_index, cs_uav_slot, preferred_format}
-        {"NORMALS",       ShaderGroup::Normals,                0, -1, F::b8g8r8a8_unorm},
-        {"MATERIAL",      ShaderGroup::Normals,                1, -1, F::b8g8r8a8_unorm},
+        {"NORMALS",       ShaderGroup::DecalNormals,           4, -1, F::b8g8r8a8_unorm},
+        {"MATERIAL",      ShaderGroup::DecalNormals,           1, -1, F::b8g8r8a8_unorm},
         {"DECALS",        ShaderGroup::DecalNormals,           0, -1, F::b8g8r8a8_unorm},
-        {"DECALS_WATER",  ShaderGroup::DecalNormalsWaterOnly,  0, -1, F::b8g8r8a8_unorm},
         {"ALBEDO",        ShaderGroup::DecalNormals,           2, -1, F::b8g8r8a8_unorm},
+        // DECALS_WATER — separable issue. The current
+        // DecalNormalsWaterOnly classification (3 manual seeds + 958
+        // auto-derived wild positives) doesn't reliably fire on
+        // water-decal draws; surface goes stale when off-water and
+        // shows wrong content on water. Worth re-bootstrapping the
+        // group when we have time to find shaders that ONLY fire
+        // with water in frame.
+        {"DECALS_WATER",  ShaderGroup::DecalNormalsWaterOnly,  0, -1, F::b8g8r8a8_unorm},
         // MOTIONVECTORS — compute path. UAV slot 0 confirmed via the
         // first-dispatch diagnostic in v0.30.14. Format observed live
         // is R16G16_FLOAT.
