@@ -28,8 +28,10 @@
 #include <httplib.h>
 #include <nlohmann/json.hpp>
 
+#include <algorithm>
 #include <array>
 #include <atomic>
+#include <cctype>
 #include <memory>
 #include <thread>
 #include <unordered_set>
@@ -343,26 +345,243 @@ void register_routes(httplib::Server& svr) {
     });
 
     // ── Shaders ──
+    //
+    // Rich query surface — filter / sort / limit at read time so we
+    // don't need a rebuild for every new investigation question. All
+    // filters are AND-ed.
+    //
+    // Identity:
+    //   ?sha_prefix=<hex>        case-insensitive prefix match on SHA256
+    //   ?crc32=<uint>            exact CRC32 match
+    //   ?is_compute=true|false   filter by shader stage
+    //
+    // Classification:
+    //   ?group=<GroupName>       e.g. Normals, UI, DecalNormals, None
+    //   ?provenance=a,b          csv: unknown | layer1_seed | layer2_signature |
+    //                                  layer3_probe | manual | derived_from_training
+    //
+    // DXBC shape:
+    //   ?output_count=N             exact
+    //   ?output_count_min / _max=N  range
+    //   ?input_count=N              exact
+    //   ?input_count_min / _max=N   range
+    //   ?bytecode_min / _max=N      bytes
+    //   ?has_rdef=true|false
+    //
+    // Observation:
+    //   ?last_seen_min=<frame>   only shaders seen at frame >= N
+    //   ?last_seen_max=<frame>   shaders seen at frame <= N
+    //
+    // Result control:
+    //   ?sort_by=<field>         bytecode|inputs|outputs|last_seen|first_seen|sha
+    //                            default: last_seen
+    //   ?sort_desc=true|false    default true (newest/largest first)
+    //   ?limit=N                 default 50, max 1000
+    //   ?mode=items|summary      summary returns aggregate counts only
+    //
+    // Examples that would have previously needed a rebuild:
+    //   ?group=UI&output_count=1&input_count_min=10        — investigate over-permissive UI sig
+    //   ?provenance=layer2_signature&group=UI              — wild positives from auto:UI
+    //   ?sort_by=bytecode&sort_desc=false&limit=20         — the simplest shaders we have
+    //   ?last_seen_min=20000&group=None                    — actively-rendering unclassified
+    //   ?mode=summary                                       — group counts
     svr.Get("/api/v1/shaders", [](const httplib::Request& req, httplib::Response& res) {
-        std::optional<domain::ShaderGroup> filter;
+        // ── Parse all filters ──
+        std::optional<domain::ShaderGroup> group_filter;
         if (req.has_param("group")) {
             const auto g = domain::parse_group(req.get_param_value("group"));
-            if (g.has_value()) filter = *g;
+            if (g.has_value()) group_filter = *g;
         }
-        std::size_t limit = 50;
-        if (req.has_param("limit")) {
-            try { limit = std::stoul(req.get_param_value("limit")); } catch (...) {}
-        }
-        if (limit > 1000) limit = 1000;
 
-        const auto items = infra::state_repository().list_shaders(filter);
+        // Provenance is a small enum; CSV parse it.
+        auto parse_provenance = [](const std::string& s)
+            -> std::optional<domain::ClassificationProvenance> {
+            using P = domain::ClassificationProvenance;
+            if (s == "unknown")                return P::Unknown;
+            if (s == "layer1_seed")            return P::Layer1Seed;
+            if (s == "layer2_signature")       return P::Layer2Signature;
+            if (s == "layer3_probe")           return P::Layer3Probe;
+            if (s == "manual")                 return P::Manual;
+            if (s == "derived_from_training")  return P::DerivedFromTraining;
+            return std::nullopt;
+        };
+        std::vector<domain::ClassificationProvenance> provenance_in;
+        if (req.has_param("provenance")) {
+            const auto csv = req.get_param_value("provenance");
+            std::size_t start = 0;
+            while (start <= csv.size()) {
+                auto end = csv.find(',', start);
+                if (end == std::string::npos) end = csv.size();
+                if (const auto p = parse_provenance(csv.substr(start, end - start)); p.has_value())
+                    provenance_in.push_back(*p);
+                if (end == csv.size()) break;
+                start = end + 1;
+            }
+        }
+
+        std::optional<bool> is_compute_filter;
+        if (req.has_param("is_compute")) {
+            const auto v = req.get_param_value("is_compute");
+            is_compute_filter = (v == "true" || v == "1");
+        }
+
+        std::optional<bool> has_rdef_filter;
+        if (req.has_param("has_rdef")) {
+            const auto v = req.get_param_value("has_rdef");
+            has_rdef_filter = (v == "true" || v == "1");
+        }
+
+        auto parse_uint = [&](const char* key, uint64_t& out) {
+            if (!req.has_param(key)) return false;
+            try { out = std::stoull(req.get_param_value(key)); return true; }
+            catch (...) { return false; }
+        };
+
+        std::optional<uint32_t> crc32_filter;
+        { uint64_t v = 0; if (parse_uint("crc32", v)) crc32_filter = static_cast<uint32_t>(v); }
+
+        std::string sha_prefix;
+        if (req.has_param("sha_prefix")) {
+            sha_prefix = req.get_param_value("sha_prefix");
+            for (auto& c : sha_prefix) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        }
+
+        std::optional<std::size_t> output_count_exact;
+        std::size_t output_count_min = 0;
+        std::size_t output_count_max = SIZE_MAX;
+        std::optional<std::size_t> input_count_exact;
+        std::size_t input_count_min  = 0;
+        std::size_t input_count_max  = SIZE_MAX;
+        std::size_t bytecode_min     = 0;
+        std::size_t bytecode_max     = SIZE_MAX;
+        uint64_t    last_seen_min    = 0;
+        uint64_t    last_seen_max    = UINT64_MAX;
+        {
+            uint64_t v = 0;
+            if (parse_uint("output_count",     v)) output_count_exact = static_cast<std::size_t>(v);
+            if (parse_uint("output_count_min", v)) output_count_min   = static_cast<std::size_t>(v);
+            if (parse_uint("output_count_max", v)) output_count_max   = static_cast<std::size_t>(v);
+            if (parse_uint("input_count",      v)) input_count_exact  = static_cast<std::size_t>(v);
+            if (parse_uint("input_count_min",  v)) input_count_min    = static_cast<std::size_t>(v);
+            if (parse_uint("input_count_max",  v)) input_count_max    = static_cast<std::size_t>(v);
+            if (parse_uint("bytecode_min",     v)) bytecode_min       = static_cast<std::size_t>(v);
+            if (parse_uint("bytecode_max",     v)) bytecode_max       = static_cast<std::size_t>(v);
+            if (parse_uint("last_seen_min",    v)) last_seen_min      = v;
+            if (parse_uint("last_seen_max",    v)) last_seen_max      = v;
+        }
+
+        std::size_t limit = 50;
+        { uint64_t v = 0; if (parse_uint("limit", v)) limit = static_cast<std::size_t>(v); }
+        if (limit == 0)    limit = 50;
+        if (limit > 1000)  limit = 1000;
+
+        const std::string sort_by = req.has_param("sort_by")
+            ? req.get_param_value("sort_by") : std::string("last_seen");
+        const bool sort_desc = !req.has_param("sort_desc") ||
+            req.get_param_value("sort_desc") != "false";
+
+        const std::string mode = req.has_param("mode")
+            ? req.get_param_value("mode") : std::string("items");
+
+        // ── Apply filters ──
+        auto items = infra::state_repository().list_shaders(group_filter);
+
+        auto matches = [&](const domain::Shader& s) -> bool {
+            const auto& id = s.id();
+            const auto& c  = s.classification();
+            const auto& f  = s.features();
+            const auto& o  = s.observation();
+
+            if (is_compute_filter.has_value() && id.is_compute != *is_compute_filter) return false;
+            if (crc32_filter.has_value() && id.crc32 != *crc32_filter) return false;
+            if (!provenance_in.empty()) {
+                bool any = false;
+                for (auto p : provenance_in) if (c.provenance == p) { any = true; break; }
+                if (!any) return false;
+            }
+            if (output_count_exact.has_value() && f.outputs.size() != *output_count_exact) return false;
+            if (f.outputs.size() < output_count_min || f.outputs.size() > output_count_max) return false;
+            if (input_count_exact.has_value()  && f.inputs.size()  != *input_count_exact)  return false;
+            if (f.inputs.size()  < input_count_min  || f.inputs.size()  > input_count_max)  return false;
+            if (f.bytecode_size < bytecode_min || f.bytecode_size > bytecode_max) return false;
+            if (has_rdef_filter.has_value() && f.rdef.has_value() != *has_rdef_filter) return false;
+            if (o.last_seen_frame < last_seen_min || o.last_seen_frame > last_seen_max) return false;
+            if (!sha_prefix.empty()) {
+                const auto hex = ::shadingway::pipeline::to_hex(id.sha256);
+                if (hex.compare(0, sha_prefix.size(), sha_prefix) != 0) return false;
+            }
+            return true;
+        };
+
+        std::vector<domain::Shader> filtered;
+        filtered.reserve(items.size());
+        for (auto& s : items) if (matches(s)) filtered.push_back(std::move(s));
+
+        // ── Summary mode short-circuits the sort + per-item serialise ──
+        if (mode == "summary") {
+            // Tally by group, by provenance, by output_count.
+            constexpr std::size_t kGroupCount = static_cast<std::size_t>(domain::ShaderGroup::Count);
+            std::array<std::size_t, kGroupCount> by_group{};
+            std::array<std::size_t, 16> by_provenance{};
+            std::array<std::size_t, 16> by_output_count{};
+            std::size_t compute_n = 0;
+            for (const auto& s : filtered) {
+                const auto gi = static_cast<std::size_t>(s.classification().group);
+                if (gi < kGroupCount) ++by_group[gi];
+                const auto pi = static_cast<std::size_t>(s.classification().provenance);
+                if (pi < by_provenance.size()) ++by_provenance[pi];
+                const auto oc = s.features().outputs.size();
+                if (oc < by_output_count.size()) ++by_output_count[oc];
+                if (s.id().is_compute) ++compute_n;
+            }
+            nlohmann::json group_obj = nlohmann::json::object();
+            for (std::size_t i = 0; i < kGroupCount; ++i) if (by_group[i] > 0)
+                group_obj[domain::group_name(static_cast<domain::ShaderGroup>(i))] = by_group[i];
+            nlohmann::json prov_obj = nlohmann::json::object();
+            for (std::size_t i = 0; i < by_provenance.size(); ++i) if (by_provenance[i] > 0)
+                prov_obj[domain::provenance_name(static_cast<domain::ClassificationProvenance>(i))] = by_provenance[i];
+            nlohmann::json out_obj = nlohmann::json::object();
+            for (std::size_t i = 0; i < by_output_count.size(); ++i) if (by_output_count[i] > 0)
+                out_obj[std::to_string(i)] = by_output_count[i];
+            send_json(res, {
+                {"total_matched", filtered.size()},
+                {"compute_count", compute_n},
+                {"pixel_count",   filtered.size() - compute_n},
+                {"by_group",       group_obj},
+                {"by_provenance",  prov_obj},
+                {"by_output_count", out_obj},
+            });
+            return;
+        }
+
+        // ── Sort ──
+        auto cmp = [&](const domain::Shader& a, const domain::Shader& b) {
+            auto key = [&](const domain::Shader& s) -> uint64_t {
+                if      (sort_by == "bytecode")    return s.features().bytecode_size;
+                else if (sort_by == "inputs")      return s.features().inputs.size();
+                else if (sort_by == "outputs")     return s.features().outputs.size();
+                else if (sort_by == "first_seen")  return s.observation().first_seen_frame;
+                else if (sort_by == "sha")         {
+                    // First 8 bytes of SHA as uint64 — gives stable ordering
+                    uint64_t v = 0;
+                    for (int i = 0; i < 8; ++i) v = (v << 8) | s.id().sha256[i];
+                    return v;
+                }
+                /* default: last_seen */               return s.observation().last_seen_frame;
+            };
+            const auto ka = key(a), kb = key(b);
+            return sort_desc ? (ka > kb) : (ka < kb);
+        };
+        std::sort(filtered.begin(), filtered.end(), cmp);
+
+        // ── Serialise (with limit) ──
         nlohmann::json arr = nlohmann::json::array();
-        for (std::size_t i = 0; i < items.size() && i < limit; ++i)
-            arr.push_back(to_json(items[i]));
+        for (std::size_t i = 0; i < filtered.size() && i < limit; ++i)
+            arr.push_back(to_json(filtered[i]));
 
         send_json(res, {
             {"count",         arr.size()},
-            {"total_matched", items.size()},
+            {"total_matched", filtered.size()},
             {"items",         arr},
         });
     });
@@ -1145,7 +1364,9 @@ void register_routes(httplib::Server& svr) {
                 "GET    /api/v1/",
                 "GET    /api/v1/health",
                 "GET    /api/v1/session",
-                "GET    /api/v1/shaders[?group=&limit=]",
+                "GET    /api/v1/shaders  (rich query: group, provenance, is_compute, sha_prefix, crc32, "
+                "output_count[_min/_max], input_count[_min/_max], bytecode_min/max, has_rdef, "
+                "last_seen_min/max, sort_by, sort_desc, limit, mode=items|summary)",
                 "GET    /api/v1/shaders/{sha256}",
                 "POST   /api/v1/shaders/{sha256}/classify    (body: {\"group\":\"<Name>\",\"evidence\"?:\"...\"})",
                 "DELETE /api/v1/shaders/{sha256}/classify    (clear manual, re-run auto)",
