@@ -41,7 +41,7 @@ namespace shadingway::ui {
 
 namespace {
 
-constexpr const char* kVersion = "0.30.37.0";
+constexpr const char* kVersion = "0.30.38.0";
 
 // Palette mirrors v0.22's overlay_style + tweaks. Master toggle uses
 // red/green; everything else uses green/amber/dim for status.
@@ -232,11 +232,10 @@ void show_buffers_section() {
     if (!ImGui::CollapsingHeader("Buffers", ImGuiTreeNodeFlags_DefaultOpen))
         return;
 
-    // Live capture/binding state now comes from PublishingService's
-    // SurfaceSnapshot map (the Surface aggregate's CaptureState +
-    // PublicationState fields are no longer mutated per draw as of
-    // v0.30.16). The Surface aggregate still owns identity (name,
-    // kind, texture_source); we only look it up via snapshot here.
+    // Live capture/binding state comes from PublishingService's
+    // SurfaceSnapshot map. As of v0.30.38, Surface aggregate carries
+    // only identity (name, texture_source) — all live state lives
+    // on OwnedTexture inside PublishingService.
     for (const auto& row : kBufferRows) {
         const auto it = g_cache.surface_snaps.find(row.name);
         const bool surf_registered = it != g_cache.surface_snaps.end();

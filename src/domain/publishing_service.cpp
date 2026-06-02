@@ -597,8 +597,10 @@ bool PublishingService::reset_one(const std::string& semantic_name) {
         rt->update_texture_bindings(semantic_name.c_str(), {0}, {0});
     }
     release_owned_unlocked(it->second);
-    ::shadingway::infra::state_repository().mutate_surface(semantic_name,
-        [](Surface& s) { s.set_unbound(); });
+    // v0.30.38: Surface aggregate no longer carries PublicationState
+    // — the API/overlay read live state from SurfaceSnapshot, which
+    // walks owned_ directly. Releasing the OwnedTexture above is the
+    // entire reset.
     return true;
 }
 
@@ -654,11 +656,8 @@ std::size_t PublishingService::reset_all() {
         }
         release_owned_unlocked(owned);
     }
-    // Update the Surface aggregates so the HTTP view reflects the reset.
-    for (const auto& e : table_) {
-        ::shadingway::infra::state_repository().mutate_surface(e.name,
-            [](Surface& s) { s.set_unbound(); });
-    }
+    // v0.30.38: no Surface state to mirror — OwnedTexture is the only
+    // live truth, SurfaceSnapshot is the read model.
     return unbound;
 }
 

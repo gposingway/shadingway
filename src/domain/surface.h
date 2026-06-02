@@ -5,12 +5,18 @@
 // and a TextureSource describing where in the render pipeline its
 // content is captured from.
 //
-// v0.30.35 simplification: the Uniform variant (constants publication
-// via runtime->set_uniform_value_*) was never wired in this rebuild
-// — its corresponding UniformSource, RestAlias, and learned_shape
-// fields had zero producers. They were deleted along with the
-// matrix_classifier infra subsystem that fed learned_shape. If the
-// constants-publication path returns, restore those fields then.
+// v0.30.35: dropped the Uniform variant (UniformSource, RestAlias,
+// learned_shape) — never wired in this rebuild. matrix_classifier
+// went with them.
+//
+// v0.30.38: dropped PublicationState + CaptureState + the four
+// mutators (note_capture / note_capture_error / set_bound /
+// set_unbound). They were a phantom mirror of
+// PublishingService::OwnedTexture — only set_unbound was still
+// called (from reset_one / reset_all, to keep the dead fields in
+// sync with OwnedTexture), and the API/overlay already read live
+// state from SurfaceSnapshot, not from Surface. Surface is now
+// pure identity: (name, optional<TextureSource>).
 
 #pragma once
 
@@ -36,18 +42,6 @@ struct TextureSource {
     uint32_t     stage          = 4; // 4 = pixel, 5 = compute
 };
 
-struct PublicationState {
-    bool      bound                 = false;
-    uint64_t  reshade_resource_id   = 0;  // hashed handle (no ASLR leak)
-    uint64_t  last_bound_frame      = 0;
-};
-
-struct CaptureState {
-    uint64_t     copy_count          = 0;
-    uint64_t     last_capture_frame  = 0;
-    std::string  last_error;
-};
-
 // ─────────────────────────────────────────────────────────────────────
 // Aggregate root
 // ─────────────────────────────────────────────────────────────────────
@@ -58,22 +52,11 @@ public:
 
     const std::string& name() const { return name_; }
 
-    const PublicationState&  publication() const { return publication_; }
-    const CaptureState&      capture()     const { return capture_; }
-
     const std::optional<TextureSource>& texture_source() const { return texture_source_; }
     void set_texture_source(TextureSource s) { texture_source_ = std::move(s); }
 
-    // ── Mutations ──
-    void note_capture(uint64_t frame);
-    void note_capture_error(uint64_t frame, std::string error);
-    void set_bound(uint64_t reshade_resource_id, uint64_t frame);
-    void set_unbound();
-
 private:
     std::string                    name_;
-    PublicationState               publication_;
-    CaptureState                   capture_;
     std::optional<TextureSource>   texture_source_;
 };
 
