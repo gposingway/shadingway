@@ -25,6 +25,7 @@
 #pragma once
 
 #include "../infra/sha256.h"
+#include "publishing_service.h"   // for BoundRt
 #include "shader.h"
 
 #include <reshade.hpp>
@@ -46,8 +47,8 @@ public:
                           ShaderGroup group,
                           uint64_t ps_handle,
                           const ::shadingway::pipeline::Sha256Digest& sha,
-                          const reshade::api::resource_view* render_targets,
-                          uint32_t render_target_count,
+                          const BoundRt* bound_rts,
+                          uint32_t bound_rt_count,
                           uint64_t current_frame);
 
     enum class Decision : uint8_t {

@@ -193,8 +193,14 @@ constexpr std::size_t kMaxUavs = 8;   // DX11 caps compute UAVs at 8 (D3D11_PS_C
 struct __declspec(uuid("4e6c1f9b-3a2d-4d51-9b6d-2f7c0c6f4a91")) CmdListState {
     uint64_t   active_ps_handle      = 0;
     uint64_t   active_cs_handle      = 0;
-    std::array<reshade::api::resource_view, kMaxRts>  render_targets{};
-    uint32_t   render_target_count   = 0;
+    // Render targets with pre-resolved descriptors. Populated at
+    // on_bind_render_targets time (which fires only when bindings
+    // change); consumed per draw by PublishingService::observe_draw
+    // and UiBypassService::trigger_pre_draw. v0.30.37: replaces the
+    // raw resource_view array — the get_resource_from_view + desc
+    // virtual calls used to run per-draw, now they run per-bind.
+    std::array<::shadingway::domain::BoundRt, kMaxRts> bound_rts{};
+    uint32_t   bound_rt_count         = 0;
     // Compute-stage UAVs tracked from push_descriptors events. Used
     // by on_dispatch to forward to PublishingService for MOTIONVECTORS
     // and any future compute-path semantics. Persists across the
@@ -445,10 +451,33 @@ void on_bind_render_targets(reshade::api::command_list* cmd_list,
     if (!g_addon_enabled.load(std::memory_order_acquire)) return;
     auto* state = state_for(cmd_list);
     if (state == nullptr) return;
+    auto* dev = cmd_list->get_device();
+
     const uint32_t n = std::min<uint32_t>(count, static_cast<uint32_t>(kMaxRts));
-    for (uint32_t i = 0; i < n; ++i) state->render_targets[i] = rtvs[i];
-    for (uint32_t i = n; i < kMaxRts; ++i) state->render_targets[i] = reshade::api::resource_view{0};
-    state->render_target_count = n;
+    // v0.30.37: resolve each RT's underlying resource handle + descriptor
+    // ONCE here at bind time. observe_draw / trigger_pre_draw used to do
+    // the same dev->get_resource_from_view + get_resource_desc round
+    // trip per matching semantic entry per draw — virtual ReShade calls
+    // on data invariant for the RTV's lifetime.
+    for (uint32_t i = 0; i < n; ++i) {
+        auto& slot = state->bound_rts[i];
+        slot = ::shadingway::domain::BoundRt{};
+        slot.view = rtvs[i];
+        if (rtvs[i].handle == 0 || dev == nullptr) continue;
+        slot.resource = dev->get_resource_from_view(rtvs[i]);
+        if (slot.resource.handle == 0) continue;
+        const auto desc = dev->get_resource_desc(slot.resource);
+        slot.is_texture_2d = (desc.type == reshade::api::resource_type::texture_2d);
+        if (slot.is_texture_2d) {
+            slot.width  = desc.texture.width;
+            slot.height = desc.texture.height;
+            slot.format = desc.texture.format;
+        }
+    }
+    for (uint32_t i = n; i < kMaxRts; ++i) {
+        state->bound_rts[i] = ::shadingway::domain::BoundRt{};
+    }
+    state->bound_rt_count = n;
 }
 
 // ── Hot path: per-draw / per-dispatch ──
@@ -471,12 +500,17 @@ bool on_draw(reshade::api::command_list* cmd_list,
     // mutex acquire.
     g_pending_draws.fetch_add(1, std::memory_order_relaxed);
 
-    // Resolve source SHA from the pipeline cache once — both UI
-    // bypass and publishing observation events want it.
+    // v0.30.37: source SHA is consumed ONLY by observation events
+    // gated behind SHADINGWAY_DIAG. In Release, skip the second
+    // shared_lock + hashmap probe + 40-byte ShaderId copy that used
+    // to feed it — the services receive a zero digest and don't
+    // touch it.
     ::shadingway::pipeline::Sha256Digest sha{};
+#if SHADINGWAY_DIAG
     if (const auto id = lookup_pipeline_id(state->active_ps_handle); id.has_value()) {
         sha = id->sha256;
     }
+#endif
 
     // UI bypass: when a UI-classified shader is about to draw, the
     // service decides whether to fire render_effects on its bound
@@ -486,8 +520,8 @@ bool on_draw(reshade::api::command_list* cmd_list,
             cmd_list, group,
             state->active_ps_handle,
             sha,
-            state->render_targets.data(),
-            state->render_target_count,
+            state->bound_rts.data(),
+            state->bound_rt_count,
             current_frame());
     }
 
@@ -495,8 +529,8 @@ bool on_draw(reshade::api::command_list* cmd_list,
         cmd_list, group,
         state->active_ps_handle,
         sha,
-        state->render_targets.data(),
-        state->render_target_count);
+        state->bound_rts.data(),
+        state->bound_rt_count);
     return false; // do not suppress the draw
 }
 
@@ -520,10 +554,13 @@ bool on_dispatch(reshade::api::command_list* cmd_list,
     g_pending_dispatches.fetch_add(1, std::memory_order_relaxed);
 
     if (group != domain::ShaderGroup::None) {
+        // SHA gated behind SHADINGWAY_DIAG — see on_draw for rationale.
         ::shadingway::pipeline::Sha256Digest sha{};
+#if SHADINGWAY_DIAG
         if (const auto id = lookup_pipeline_id(state->active_cs_handle); id.has_value()) {
             sha = id->sha256;
         }
+#endif
         ::shadingway::domain::publishing_service().observe_dispatch(
             cmd_list, group,
             state->active_cs_handle,

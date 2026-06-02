@@ -36,8 +36,8 @@ void UiBypassService::trigger_pre_draw(reshade::api::command_list* cmd_list,
                                        ShaderGroup group,
                                        uint64_t ps_handle,
                                        const ::shadingway::pipeline::Sha256Digest& sha,
-                                       const reshade::api::resource_view* render_targets,
-                                       uint32_t render_target_count,
+                                       const BoundRt* bound_rts,
+                                       uint32_t bound_rt_count,
                                        uint64_t current_frame) {
     if (group != ShaderGroup::UI) return;
 
@@ -52,22 +52,25 @@ void UiBypassService::trigger_pre_draw(reshade::api::command_list* cmd_list,
 
     do {
         if (!service_ready) { decision = Decision::SkippedDisabled; break; }
-        if (render_target_count == 0 || render_targets[0].handle == 0) {
+        if (bound_rt_count == 0 || bound_rts[0].view.handle == 0) {
             decision = Decision::SkippedNoTarget; break;
         }
 
-        const auto target = render_targets[0];
-        auto* dev = cmd_list->get_device();
-        if (dev == nullptr) { decision = Decision::SkippedNoTarget; break; }
-        const auto src_res = dev->get_resource_from_view(target);
-        if (src_res.handle == 0) { decision = Decision::SkippedNoTarget; break; }
-        const auto src_desc = dev->get_resource_desc(src_res);
-        if (src_desc.type != reshade::api::resource_type::texture_2d) {
+        // v0.30.37: RT 0's underlying resource + descriptor were
+        // resolved upstream in on_bind_render_targets and cached on
+        // CmdListState. FFXIV's ~256 UI draws per frame used to pay
+        // 3 ReShade-API virtuals here just to reject most of them
+        // as SkippedWrongTarget; now we read the cache.
+        const auto& rt0 = bound_rts[0];
+        if (rt0.resource.handle == 0) {
             decision = Decision::SkippedNoTarget; break;
         }
-        rt_w      = src_desc.texture.width;
-        rt_h      = src_desc.texture.height;
-        rt_format = static_cast<uint32_t>(src_desc.texture.format);
+        if (!rt0.is_texture_2d) {
+            decision = Decision::SkippedNoTarget; break;
+        }
+        rt_w      = rt0.width;
+        rt_h      = rt0.height;
+        rt_format = static_cast<uint32_t>(rt0.format);
 
         // Gate: target's underlying resource handle must equal one of
         // the swap chain's back buffers. HDR-proof — works regardless
@@ -87,7 +90,7 @@ void UiBypassService::trigger_pre_draw(reshade::api::command_list* cmd_list,
         // Resource-handle membership against the cached back-buffer
         // set ensures we only fire on the thing that actually gets
         // presented.
-        if (!::shadingway::domain::publishing_service().is_back_buffer(src_res.handle)) {
+        if (!::shadingway::domain::publishing_service().is_back_buffer(rt0.resource.handle)) {
             skipped_wrong_target_.fetch_add(1, std::memory_order_relaxed);
             const uint64_t packed = (uint64_t(rt_w) << 32) | uint64_t(rt_h);
             last_skipped_wh_.store(packed, std::memory_order_release);
@@ -107,7 +110,7 @@ void UiBypassService::trigger_pre_draw(reshade::api::command_list* cmd_list,
             decision = Decision::SkippedAlreadyFired; break;
         }
 
-        rt->render_effects(cmd_list, target, target);
+        rt->render_effects(cmd_list, rt0.view, rt0.view);
         triggers_total_.fetch_add(1, std::memory_order_relaxed);
         const uint64_t packed = (uint64_t(rt_w) << 32) | uint64_t(rt_h);
         last_target_wh_.store(packed, std::memory_order_release);

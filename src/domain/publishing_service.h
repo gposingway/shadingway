@@ -42,6 +42,24 @@
 
 namespace shadingway::domain {
 
+// A render-target binding with its underlying resource descriptor
+// pre-resolved at bind time. Replaces the per-draw
+//   dev->get_resource_from_view(rtv) + dev->get_resource_desc(res)
+// virtuals that v0.30.36 was paying on every classified draw.
+//
+// reshade_bridge populates one of these per bound RTV inside
+// on_bind_render_targets (which fires only when the binding
+// changes), and observe_draw / trigger_pre_draw consume the cached
+// fields without going back to the device.
+struct BoundRt {
+    reshade::api::resource_view view{};
+    reshade::api::resource      resource{};
+    uint32_t                    width         = 0;
+    uint32_t                    height        = 0;
+    reshade::api::format        format        = reshade::api::format::unknown;
+    bool                        is_texture_2d = false;
+};
+
 class PublishingService {
 public:
     // ── Lifecycle ────────────────────────────────────────────────────
@@ -58,9 +76,10 @@ public:
     // ── Hot path ─────────────────────────────────────────────────────
 
     // Called from reshade_bridge::on_draw for every draw that the
-    // ClassificationService can classify. `state` carries the
-    // currently-bound render targets (populated by
-    // bind_render_targets_and_depth_stencil event).
+    // ClassificationService can classify. `bound_rts` carries the
+    // currently-bound render targets WITH their underlying resource
+    // descriptors pre-resolved (see BoundRt above) — populated by
+    // bind_render_targets event, cached on CmdListState.
     //
     // No-ops cheaply when:
     //   - publishing_mode == Disabled
@@ -70,8 +89,8 @@ public:
                       ShaderGroup current_group,
                       uint64_t source_pipeline_handle,
                       const ::shadingway::pipeline::Sha256Digest& source_sha,
-                      const reshade::api::resource_view* render_targets,
-                      uint32_t render_target_count);
+                      const BoundRt* bound_rts,
+                      uint32_t bound_rt_count);
 
     // Compute-path capture. Called from reshade_bridge::on_dispatch
     // for every dispatch the ClassificationService can classify. The

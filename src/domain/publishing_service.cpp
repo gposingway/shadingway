@@ -314,11 +314,9 @@ void PublishingService::observe_draw(reshade::api::command_list* cmd_list,
                                       ShaderGroup current_group,
                                       uint64_t source_pipeline_handle,
                                       const ::shadingway::pipeline::Sha256Digest& source_sha,
-                                      const reshade::api::resource_view* render_targets,
-                                      uint32_t render_target_count) {
-    if (cmd_list == nullptr || render_target_count == 0) return;
-    auto* dev = device_.load(std::memory_order_acquire);
-    if (dev == nullptr) return;
+                                      const BoundRt* bound_rts,
+                                      uint32_t bound_rt_count) {
+    if (cmd_list == nullptr || bound_rt_count == 0) return;
 
     const auto mode = publishing_mode_mirror_.load(std::memory_order_acquire);
     if (mode == PublishingMode::Disabled) return;
@@ -353,23 +351,24 @@ void PublishingService::observe_draw(reshade::api::command_list* cmd_list,
     };
 
     // Locate entries whose group matches and rt_index is in range.
+    // v0.30.37: the per-RTV resource-handle + descriptor lookup that
+    // used to run here per matching entry per draw was moved upstream
+    // to reshade_bridge::on_bind_render_targets — see BoundRt in
+    // publishing_service.h. We now read invariant data straight off
+    // the cache without going back to the device.
     for (const auto& e : table_) {
         if (e.source_group != current_group) continue;
         if (e.rt_index < 0) continue; // skip compute-path entries
-        if (static_cast<uint32_t>(e.rt_index) >= render_target_count) continue;
+        if (static_cast<uint32_t>(e.rt_index) >= bound_rt_count) continue;
 
-        const auto rtv = render_targets[e.rt_index];
-        if (rtv.handle == 0) { emit_capture(e, "skipped_null_view", 0, 0, 0); continue; }
-        const auto src_res = dev->get_resource_from_view(rtv);
-        if (src_res.handle == 0) { emit_capture(e, "skipped_null_resource", 0, 0, 0); continue; }
+        const auto& rt = bound_rts[e.rt_index];
+        if (rt.view.handle == 0) { emit_capture(e, "skipped_null_view", 0, 0, 0); continue; }
+        if (rt.resource.handle == 0) { emit_capture(e, "skipped_null_resource", 0, 0, 0); continue; }
+        if (!rt.is_texture_2d) { emit_capture(e, "skipped_not_texture_2d", 0, 0, 0); continue; }
 
-        const auto src_desc = dev->get_resource_desc(src_res);
-        if (src_desc.type != reshade::api::resource_type::texture_2d) {
-            emit_capture(e, "skipped_not_texture_2d", 0, 0, 0); continue;
-        }
-        const uint32_t rt_w = src_desc.texture.width;
-        const uint32_t rt_h = src_desc.texture.height;
-        const uint32_t rt_format = static_cast<uint32_t>(src_desc.texture.format);
+        const uint32_t rt_w = rt.width;
+        const uint32_t rt_h = rt.height;
+        const uint32_t rt_format = static_cast<uint32_t>(rt.format);
 
         // Format predicate. When a semantic entry pins a preferred
         // DXGI format, draws with any other format are filtered here
@@ -377,7 +376,7 @@ void PublishingService::observe_draw(reshade::api::command_list* cmd_list,
         // first-format-wins lock from picking up a non-canonical
         // pass that happens to fire first.
         if (e.preferred_format != reshade::api::format::unknown &&
-            src_desc.texture.format != e.preferred_format) {
+            rt.format != e.preferred_format) {
             skipped_shape_mismatch_.fetch_add(1, std::memory_order_relaxed);
             emit_capture(e, "skipped_format_mismatch", rt_w, rt_h, rt_format);
             continue;
@@ -400,7 +399,7 @@ void PublishingService::observe_draw(reshade::api::command_list* cmd_list,
         // Allocate/match owned texture under mutex_.
         std::lock_guard lock(mutex_);
         auto& owned = owned_[e.name];
-        if (!ensure_owned_unlocked(owned, rt_w, rt_h, src_desc.texture.format)) {
+        if (!ensure_owned_unlocked(owned, rt_w, rt_h, rt.format)) {
             // Already locked to a different shape (typically a
             // different DXGI format at the same resolution).
             skipped_shape_mismatch_.fetch_add(1, std::memory_order_relaxed);
@@ -410,7 +409,7 @@ void PublishingService::observe_draw(reshade::api::command_list* cmd_list,
         }
 
         // Copy the source RT into our owned texture.
-        cmd_list->copy_resource(src_res, owned.texture);
+        cmd_list->copy_resource(rt.resource, owned.texture);
         ++owned.copy_count;
         owned.last_capture_frame = ::shadingway::infra::current_frame();
         copies_total_.fetch_add(1, std::memory_order_relaxed);
@@ -462,8 +461,12 @@ void PublishingService::observe_dispatch(reshade::api::command_list* cmd_list,
 
     // First-hit diagnostic: when a compute group's dispatch first
     // fires through here, log the full UAV slot map so we can confirm
-    // which slot carries the meaningful texture. Once the right slot
-    // is wired in the semantic table this is silent.
+    // which slot carries the meaningful texture. v0.30.37: the whole
+    // block is purely diagnostic — gated behind SHADINGWAY_DIAG so
+    // Release stops taking PublishingService::mutex_ on every
+    // classified dispatch just to test set::count on an already-
+    // logged group.
+#if SHADINGWAY_DIAG
     {
         std::lock_guard lock(mutex_);
         if (!dispatch_logged_groups_.count(current_group)) {
@@ -483,6 +486,7 @@ void PublishingService::observe_dispatch(reshade::api::command_list* cmd_list,
             ::shadingway::logging::info(msg);
         }
     }
+#endif
 
 #if SHADINGWAY_DIAG
     const uint64_t cs_frame = ::shadingway::infra::current_frame();
