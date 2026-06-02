@@ -23,13 +23,4 @@ const char* publishing_mode_name(PublishingMode m) {
     return "unknown";
 }
 
-const char* training_lifecycle_name(TrainingLifecycle l) {
-    switch (l) {
-        case TrainingLifecycle::Initialized: return "initialized";
-        case TrainingLifecycle::Operational: return "operational";
-        case TrainingLifecycle::Validated:   return "validated";
-    }
-    return "unknown";
-}
-
 } // namespace shadingway::domain

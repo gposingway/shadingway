@@ -5,16 +5,8 @@
 
 namespace shadingway::domain {
 
-const char* surface_kind_name(SurfaceKind k) {
-    switch (k) {
-        case SurfaceKind::Texture: return "texture";
-        case SurfaceKind::Uniform: return "uniform";
-    }
-    return "unknown";
-}
-
-Surface::Surface(std::string name, SurfaceKind kind)
-    : name_(std::move(name)), kind_(kind) {}
+Surface::Surface(std::string name)
+    : name_(std::move(name)) {}
 
 void Surface::note_capture(uint64_t frame) {
     ++capture_.copy_count;

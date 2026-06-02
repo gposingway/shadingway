@@ -259,20 +259,11 @@ nlohmann::json to_json(const domain::GameTarget& t) {
     };
 }
 
-nlohmann::json to_json(const domain::TrainingState& t) {
-    return {
-        {"lifecycle",          domain::training_lifecycle_name(t.lifecycle)},
-        {"last_trained_at",    t.last_trained_at},
-        {"achieved_by_aspect", t.achieved_by_aspect},
-    };
-}
-
 nlohmann::json to_json(const domain::Session& s) {
     return {
         {"activity",        domain::activity_name(s.activity())},
         {"publishing_mode", domain::publishing_mode_name(s.publishing_mode())},
         {"target",          to_json(s.target())},
-        {"training",        to_json(s.training())},
         {"counters",        to_json(s.counters())},
         {"frame_index",     s.frame_index()},
         {"last_demotion_reason", s.last_demotion_reason()},
@@ -287,19 +278,13 @@ nlohmann::json to_json(const domain::Surface& s,
                        const domain::PublishingService::SurfaceSnapshot* snap) {
     nlohmann::json doc;
     doc["name"]  = s.name();
-    doc["kind"]  = domain::surface_kind_name(s.kind());
+    // "kind" preserved for API back-compat — v0.30.35 dropped the
+    // Uniform variant; texture is now the only published surface kind.
+    doc["kind"]  = "texture";
     doc["bound"]              = snap ? snap->bound              : false;
     doc["capture_count"]      = snap ? snap->copy_count         : uint64_t{0};
     doc["last_capture_frame"] = snap ? snap->last_capture_frame : uint64_t{0};
     doc["last_error"]         = snap ? snap->last_error         : std::string{};
-    doc["has_learned_shape"]  = s.learned_shape().has_value();
-    if (s.rest_alias().has_value()) {
-        doc["rest_alias"] = {
-            {"rest_name", s.rest_alias()->rest_name},
-            {"candidates", s.rest_alias()->candidate_canonicals},
-            {"learn_source", s.rest_alias()->learn_source},
-        };
-    }
     return doc;
 }
 
@@ -1121,8 +1106,20 @@ void register_routes(httplib::Server& svr) {
     });
 
     // ── Training ──
+    //
+    // v0.30.35: the GET endpoint previously returned a TrainingState
+    // struct that no production code ever wrote — lifecycle stayed
+    // Initialized forever, achieved_by_aspect stayed empty. The struct
+    // was deleted; this endpoint now reports the real training output:
+    // the installed signatures.
     svr.Get("/api/v1/training", [](const httplib::Request&, httplib::Response& res) {
-        send_json(res, to_json(infra::state_repository().session().training()));
+        const auto sigs = infra::state_repository().persisted_signatures();
+        nlohmann::json names = nlohmann::json::array();
+        for (const auto& s : sigs) names.push_back(s.name);
+        send_json(res, {
+            {"installed_signature_count", sigs.size()},
+            {"installed_signature_names", names},
+        });
     });
 
     // Read-only derivation: runs the synthesizer against the current
@@ -1614,7 +1611,7 @@ void register_query_sources() {
             const bool have = it != snaps.end();
             out.push_back({
                 {"name",                s.name()},
-                {"kind",                domain::surface_kind_name(s.kind())},
+                {"kind",                "texture"},
                 {"bound",               have ? it->second.bound : false},
                 {"copy_count",          have ? it->second.copy_count : uint64_t{0}},
                 {"last_capture_frame",  have ? it->second.last_capture_frame : uint64_t{0}},

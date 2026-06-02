@@ -210,6 +210,11 @@ nlohmann::json shader_to_json(const domain::Shader& s) {
 }
 
 nlohmann::json session_to_json(const domain::Session& s) {
+    // v0.30.35: removed the "training" block (TrainingState was inert
+    // at runtime — see session.h). Activity / counters / frame_index
+    // are still written so external tooling that reads the file mid-
+    // session sees plausible values, but session_from_json ignores
+    // them on load — they're runtime state, not persistence.
     return {
         {"activity",        domain::activity_name(s.activity())},
         {"publishing_mode", domain::publishing_mode_name(s.publishing_mode())},
@@ -218,11 +223,6 @@ nlohmann::json session_to_json(const domain::Session& s) {
             {"exe_path",        s.target().exe_path},
             {"file_version",    s.target().file_version},
             {"product_version", s.target().product_version},
-        }},
-        {"training", {
-            {"lifecycle",          domain::training_lifecycle_name(s.training().lifecycle)},
-            {"last_trained_at",    s.training().last_trained_at},
-            {"achieved_by_aspect", s.training().achieved_by_aspect},
         }},
         {"counters", {
             {"presents",   s.counters().presents},
@@ -245,23 +245,8 @@ void session_from_json(const nlohmann::json& j, domain::Session& session) {
     }
     session.set_target(std::move(t));
 
-    if (j.contains("training") && j["training"].is_object()) {
-        domain::TrainingState ts;
-        const auto& tj = j["training"];
-        if (tj.contains("lifecycle") && tj["lifecycle"].is_string()) {
-            const std::string lc = tj["lifecycle"];
-            if      (lc == "validated")   ts.lifecycle = domain::TrainingLifecycle::Validated;
-            else if (lc == "operational") ts.lifecycle = domain::TrainingLifecycle::Operational;
-            else                          ts.lifecycle = domain::TrainingLifecycle::Initialized;
-        }
-        if (tj.contains("last_trained_at") && tj["last_trained_at"].is_string())
-            ts.last_trained_at = tj["last_trained_at"];
-        if (tj.contains("achieved_by_aspect") && tj["achieved_by_aspect"].is_object()) {
-            for (auto& [k, v] : tj["achieved_by_aspect"].items())
-                if (v.is_number()) ts.achieved_by_aspect[k] = v.get<float>();
-        }
-        session.record_training_run(std::move(ts));
-    }
+    // Legacy "training" block (v0.30.34 and earlier) is silently
+    // dropped — nothing to restore now that TrainingState is gone.
     // Activity / counters / frame_index are runtime state — not
     // restored from disk. The next session boots fresh in
     // Bootstrapping.
@@ -560,12 +545,11 @@ void StateRepository::clear_shaders() {
 
 // ── Surfaces ──
 
-domain::Surface& StateRepository::upsert_surface(
-    const std::string& name, domain::SurfaceKind kind) {
+domain::Surface& StateRepository::upsert_surface(const std::string& name) {
     std::lock_guard lock(mutex_);
     auto it = surfaces_.find(name);
     if (it == surfaces_.end()) {
-        auto [inserted, _] = surfaces_.emplace(name, domain::Surface(name, kind));
+        auto [inserted, _] = surfaces_.emplace(name, domain::Surface(name));
         return inserted->second;
     }
     return it->second;

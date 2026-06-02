@@ -117,7 +117,7 @@ public:
 
     // ── Surface repository ──
 
-    domain::Surface& upsert_surface(const std::string& name, domain::SurfaceKind kind);
+    domain::Surface& upsert_surface(const std::string& name);
     std::optional<domain::Surface> find_surface(const std::string& name) const;
     std::vector<domain::Surface>   list_surfaces() const;
     void mutate_surface(const std::string& name,

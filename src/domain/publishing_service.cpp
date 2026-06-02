@@ -106,8 +106,7 @@ void PublishingService::initialize() {
     // Register each semantic as a Surface in the repository so the
     // HTTP API can list them from day one.
     for (const auto& e : table_) {
-        auto& surface = ::shadingway::infra::state_repository().upsert_surface(
-            e.name, SurfaceKind::Texture);
+        auto& surface = ::shadingway::infra::state_repository().upsert_surface(e.name);
         TextureSource src;
         src.source_group = e.source_group;
         src.slot         = e.rt_index;
