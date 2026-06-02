@@ -340,6 +340,29 @@ void StateRepository::load() {
         // surfaces persistence intentionally minimal — their state is
         // mostly transient capture metadata; rebuilt on next session.
 
+        // v0.30.39: cache-validity keys (top-level block).
+        if (doc.contains("cache_keys") && doc["cache_keys"].is_object()) {
+            const auto& ck = doc["cache_keys"];
+            if (ck.contains("file_version") && ck["file_version"].is_string())
+                cache_keys_.file_version = ck["file_version"].get<std::string>();
+            if (ck.contains("seed_ini_hash") && ck["seed_ini_hash"].is_string())
+                cache_keys_.seed_ini_hash = ck["seed_ini_hash"].get<std::string>();
+            if (ck.contains("library_hash") && ck["library_hash"].is_string())
+                cache_keys_.library_hash = ck["library_hash"].get<std::string>();
+        }
+
+        // Migration from v0.30.36-38: those versions persisted
+        // file_version inside session.target. If the new top-level
+        // cache_keys.file_version is empty but the legacy field is
+        // populated, seed it forward so the upgrade boot doesn't
+        // gratuitously lose a working invalidation signal (relevant
+        // for non-FFXIV uses of Shadingway; FFXIV always has
+        // "1.0.0.0" so this is a no-op there).
+        if (cache_keys_.file_version.empty() &&
+            !session_.target().file_version.empty()) {
+            cache_keys_.file_version = session_.target().file_version;
+        }
+
         ::shadingway::logging::info(
             "state_repository: loaded " + std::to_string(shaders_.size()) +
             " shaders from " + path.string());
@@ -364,6 +387,13 @@ bool StateRepository::save() const {
     nlohmann::json sigs = nlohmann::json::array();
     for (const auto& s : persisted_signatures_) sigs.push_back(signature_to_json(s));
     doc["installed_signatures"] = sigs;
+
+    // v0.30.39: cache-validity keys as a top-level block.
+    doc["cache_keys"] = {
+        {"file_version",  cache_keys_.file_version},
+        {"seed_ini_hash", cache_keys_.seed_ini_hash},
+        {"library_hash",  cache_keys_.library_hash},
+    };
 
     // Surfaces are recomputed at runtime — not persisted in v0.30.
 
@@ -584,6 +614,19 @@ void StateRepository::mutate_surface(
 StateRepository& state_repository() {
     static StateRepository instance;
     return instance;
+}
+
+// ── Cache keys (v0.30.39) ──
+
+StateRepository::CacheKeys StateRepository::cache_keys() const {
+    std::lock_guard lock(mutex_);
+    return cache_keys_;
+}
+
+void StateRepository::mutate_cache_keys(
+    const std::function<void(CacheKeys&)>& fn) {
+    std::lock_guard lock(mutex_);
+    fn(cache_keys_);
 }
 
 } // namespace shadingway::infra

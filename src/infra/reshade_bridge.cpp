@@ -571,6 +571,30 @@ bool on_dispatch(reshade::api::command_list* cmd_list,
     return false;
 }
 
+// ─────────────────────────────────────────────────────────────────────
+// Activity heuristic state (v0.30.39)
+// ─────────────────────────────────────────────────────────────────────
+//
+// These describe the pipeline-counter delta history that drives
+// promote_to_steady / demote_to_discovering. They are mutated EXCLUSIVELY
+// inside the mutate_session lambda in on_reshade_present, which holds
+// state_repository().mutex_. The Session::counters().pipelines value
+// they consume is written from on_init_pipeline via mutate_session
+// (potentially on a non-render thread during async shader compile),
+// serialized through the same mutex. Do NOT read these outside the
+// mutex without first wrapping them in std::atomic.
+//
+// g_last_pipeline_growth uses std::optional as a sentinel: nullopt
+// means "no real pipeline activity yet observed", so a cache-warm
+// boot (where init_pipeline events fire BEFORE the first present
+// brings pipelines_delta=0) can't satisfy the promotion window on
+// frame 1.
+std::optional<std::chrono::steady_clock::time_point> g_last_pipeline_growth;
+uint64_t g_prev_pipeline_count = 0;
+
+constexpr std::chrono::seconds kSteadyPromotionWindow{3};
+constexpr uint64_t            kDemotionPipelineThreshold = 32;
+
 // reshade_present: per-frame tick. Drives Session.activity transitions
 // + counters; refreshes the cached backbuffer size for the publishing
 // resolution gate.
@@ -585,16 +609,42 @@ void on_reshade_present(reshade::api::effect_runtime* /*runtime*/) {
     const auto dispatches_delta =
         g_pending_dispatches.exchange(0, std::memory_order_relaxed);
 
+    const auto now = std::chrono::steady_clock::now();
     uint64_t frame_after = 0;
     state_repository().mutate_session(
-        [draws_delta, dispatches_delta, &frame_after](domain::Session& s) {
+        [draws_delta, dispatches_delta, now, &frame_after](domain::Session& s) {
             if (draws_delta || dispatches_delta)
                 s.add_counters(draws_delta, dispatches_delta);
             s.note_present();
             frame_after = s.frame_index();
+
             // Bootstrapping → Discovering on first present.
             if (s.activity() == domain::Activity::Bootstrapping)
                 s.promote_to_discovering();
+
+            // Activity heuristic (v0.30.39): treat sustained zero
+            // pipeline-counter growth as "classification settled".
+            //
+            //   delta>0  → mark growth NOW, demote if it's a big burst
+            //              (zone change → re-enter Discovering).
+            //   delta==0 → if we've seen growth before AND the window
+            //              has elapsed, promote to Steady.
+            const uint64_t pipelines = s.counters().pipelines;
+            const uint64_t delta = pipelines - g_prev_pipeline_count;
+            g_prev_pipeline_count = pipelines;
+
+            if (delta > 0) {
+                g_last_pipeline_growth = now;
+                if (s.activity() == domain::Activity::Steady &&
+                    delta >= kDemotionPipelineThreshold) {
+                    s.demote_to_discovering(
+                        std::to_string(delta) + " new pipelines");
+                }
+            } else if (s.activity() == domain::Activity::Discovering &&
+                       g_last_pipeline_growth.has_value() &&
+                       (now - *g_last_pipeline_growth) >= kSteadyPromotionWindow) {
+                s.promote_to_steady();
+            }
         });
     g_current_frame.store(frame_after, std::memory_order_release);
     ::shadingway::domain::publishing_service().refresh_backbuffer_size();
@@ -625,6 +675,21 @@ void on_destroy_runtime(reshade::api::effect_runtime* runtime) {
     ::shadingway::logging::info("reshade_bridge: effect runtime destroy");
 }
 
+// v0.30.39: deferred-capture flush. reshade_begin_effects fires once
+// per frame right before ReShade samples our SRVs to render effects —
+// the only correct landing site for copy_resource so this frame's
+// content is what gets sampled. current_frame() here is still N (the
+// frame whose draws were just submitted); on_reshade_present, which
+// bumps the counter to N+1, fires AFTER us.
+void on_reshade_begin_effects(reshade::api::effect_runtime* /*runtime*/,
+                               reshade::api::command_list* cmd_list,
+                               reshade::api::resource_view /*rtv*/,
+                               reshade::api::resource_view /*rtv_srgb*/) {
+    if (!g_addon_enabled.load(std::memory_order_acquire)) return;
+    ::shadingway::domain::publishing_service().flush_deferred_captures(
+        cmd_list, g_current_frame.load(std::memory_order_acquire));
+}
+
 } // namespace
 
 // ─────────────────────────────────────────────────────────────────────
@@ -652,6 +717,7 @@ void register_reshade_events() {
     reshade::register_event<reshade::addon_event::destroy_effect_runtime>(on_destroy_runtime);
     reshade::register_event<reshade::addon_event::init_pipeline>(on_init_pipeline);
     reshade::register_event<reshade::addon_event::reshade_present>(on_reshade_present);
+    reshade::register_event<reshade::addon_event::reshade_begin_effects>(on_reshade_begin_effects);
 
     // Per-command-list state machine
     reshade::register_event<reshade::addon_event::init_command_list>(on_init_command_list);
@@ -678,6 +744,7 @@ void unregister_reshade_events() {
     reshade::unregister_event<reshade::addon_event::destroy_effect_runtime>(on_destroy_runtime);
     reshade::unregister_event<reshade::addon_event::init_pipeline>(on_init_pipeline);
     reshade::unregister_event<reshade::addon_event::reshade_present>(on_reshade_present);
+    reshade::unregister_event<reshade::addon_event::reshade_begin_effects>(on_reshade_begin_effects);
 
     reshade::unregister_event<reshade::addon_event::init_command_list>(on_init_command_list);
     reshade::unregister_event<reshade::addon_event::destroy_command_list>(on_destroy_command_list);

@@ -74,6 +74,21 @@ public:
     const std::vector<std::string>& seed_load_warnings() const { return seed_load_warnings_; }
     const std::vector<std::filesystem::path>& seed_attempted_paths() const { return seed_attempted_paths_; }
 
+    // v0.30.39: seed-INI fingerprint, set alongside the seed maps by
+    // composition::wire_classification_service. Read by the cache-
+    // validity gate at boot — when this changes, the persisted shader
+    // cache is dropped. Stored separately from the seed maps so the
+    // gate doesn't have to re-open the INI file.
+    void set_seed_fingerprint(std::string fp) { seed_fingerprint_ = std::move(fp); }
+    const std::string& seed_fingerprint() const { return seed_fingerprint_; }
+
+    // v0.30.39: deterministic fingerprint of the active signature
+    // library — hex SHA-256 over a hand-rolled canonical text form
+    // (NOT a nlohmann::json::dump, which is fragile across nlohmann
+    // variants). Recomputed on demand to avoid staleness when
+    // install_signature() mutates the library mid-session.
+    std::string library_fingerprint() const;
+
 private:
     std::unordered_map<uint32_t, ShaderGroup> seed_pixel_;
     std::unordered_map<uint32_t, ShaderGroup> seed_compute_;
@@ -83,6 +98,7 @@ private:
     std::filesystem::path                     seed_source_path_;
     std::vector<std::string>                  seed_load_warnings_;
     std::vector<std::filesystem::path>        seed_attempted_paths_;
+    std::string                               seed_fingerprint_;
 };
 
 // Process-wide service. Caller injects seed/library at startup.

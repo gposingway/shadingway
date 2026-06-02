@@ -408,37 +408,16 @@ void PublishingService::observe_draw(reshade::api::command_list* cmd_list,
             continue;
         }
 
-        // Copy the source RT into our owned texture.
-        cmd_list->copy_resource(rt.resource, owned.texture);
-        ++owned.copy_count;
-        owned.last_capture_frame = ::shadingway::infra::current_frame();
-        copies_total_.fetch_add(1, std::memory_order_relaxed);
-        emit_capture(e, "captured", rt_w, rt_h, rt_format);
-        // Surface aggregate state is no longer mutated per-draw (v0.30.16);
-        // API/overlay merge OwnedTexture state via surface_snapshots().
-
-        // Publishing gate: skip the bind call when REST owns the surface.
-        if (mode == PublishingMode::Cooperative) continue;
-
-        // First-bind: tell ReShade about our SRV under the semantic name.
-        if (!owned.bound) {
-            auto* rt = runtime_.load(std::memory_order_acquire);
-            if (rt != nullptr) {
-                rt->update_texture_bindings(e.name.c_str(), owned.srv, owned.srv_srgb);
-                owned.bound = true;
-                bindings_published_.fetch_add(1, std::memory_order_relaxed);
-                // info-level only on the FIRST successful bind for this
-                // surface, otherwise reduce to debug — repeated rebinds
-                // (which the resolution gate should now prevent but can
-                // still happen on legitimate resize) just flood the ring.
-                const bool first_for_surface = (owned.copy_count == 1);
-                const std::string msg =
-                    std::string("publishing: bound '") + e.name + "' to ReShade (" +
-                    std::to_string(owned.src_width) + "x" + std::to_string(owned.src_height) + ")";
-                if (first_for_surface) ::shadingway::logging::info(msg);
-                else                   ::shadingway::logging::debug(msg);
-            }
-        }
+        // v0.30.39: DEFERRED CAPTURE. Don't call copy_resource here.
+        // Just record the latest qualifying source for this frame.
+        // flush_deferred_captures() (hooked at reshade_begin_effects)
+        // performs ONE copy_resource per semantic per frame using the
+        // most recently recorded source — last-wins semantics matching
+        // v0.30.32+ visual qualification, but ~63× fewer GPU copies at
+        // 4K in DecalNormals-heavy scenes (Limsa, towns, instances).
+        owned.pending_source = rt.resource;
+        owned.pending_frame  = ::shadingway::infra::current_frame();
+        emit_capture(e, "pending_recorded", rt_w, rt_h, rt_format);
     }
 }
 
@@ -573,6 +552,90 @@ void PublishingService::observe_dispatch(reshade::api::command_list* cmd_list,
                     std::to_string(owned.src_width) + "x" + std::to_string(owned.src_height) +
                     ", compute UAV)");
             }
+        }
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────
+// Deferred capture flush (v0.30.39)
+// ─────────────────────────────────────────────────────────────────────
+//
+// Hooked at reshade_begin_effects — fires once per frame, right before
+// ReShade renders post-FX. At this point every observe_draw for the
+// frame has run and recorded the latest qualifying source into
+// owned.pending_source. We issue ONE copy_resource per semantic that
+// has a fresh pending source, then publish the binding on first
+// success. Net: 4 copies/frame instead of ~252 at 4K (FFXIV's
+// DecalNormals 5-RT pass fires ~63 times/frame).
+//
+// Frame ordering invariant: current_frame() is bumped in
+// on_reshade_present which fires AFTER reshade_begin_effects. So at
+// flush time, current_frame() == the frame whose draws we're flushing
+// == pending_frame. The caller passes that frame in explicitly for
+// the gate.
+void PublishingService::flush_deferred_captures(
+    reshade::api::command_list* cmd_list, uint64_t flushing_frame) {
+    if (cmd_list == nullptr) return;
+    auto* dev = device_.load(std::memory_order_acquire);
+    if (dev == nullptr) return;
+
+    const auto mode = publishing_mode_mirror_.load(std::memory_order_acquire);
+    if (mode == PublishingMode::Disabled) return;
+
+    auto* runtime = runtime_.load(std::memory_order_acquire);
+    std::lock_guard lock(mutex_);
+
+    for (auto& [name, owned] : owned_) {
+        // Gate 1: must have a pending source from THIS frame. Stale
+        // pending sources (e.g. from a frame where the group fired
+        // but this one didn't) are skipped cleanly.
+        if (owned.pending_frame != flushing_frame) continue;
+        if (owned.pending_source.handle == 0) continue;
+
+        // Gate 2: defensive resource validity check. If the engine
+        // reaped/aliased the source handle between observe and flush
+        // (zone-load, swap-chain resize, alt-tab), copy_resource against
+        // a freed resource is undefined behaviour. ONE virtual call per
+        // semantic per frame — ~0.5µs total budget at present-time on
+        // the path that just clawed back gigabytes of bandwidth.
+        const auto src_desc = dev->get_resource_desc(owned.pending_source);
+        if (src_desc.type != reshade::api::resource_type::texture_2d ||
+            src_desc.texture.width  != owned.src_width  ||
+            src_desc.texture.height != owned.src_height ||
+            src_desc.texture.format != owned.src_format) {
+            // Stale or aliased source — clear and skip this frame.
+            // OwnedTexture retains last frame's content; harmless.
+            owned.pending_source = {0};
+            continue;
+        }
+
+        // Copy. last-wins of the frame.
+        cmd_list->copy_resource(owned.pending_source, owned.texture);
+        ++owned.copy_count;
+        owned.last_capture_frame = flushing_frame;
+        copies_total_.fetch_add(1, std::memory_order_relaxed);
+        // Mark consumed so a hypothetical second flush in the same
+        // frame is a no-op.
+        owned.pending_source = {0};
+
+        // Publishing gate: skip the bind call when REST owns the
+        // surface.
+        if (mode == PublishingMode::Cooperative) continue;
+
+        // First-bind: publish the SRV under the semantic name. Moved
+        // from observe_draw — the canonical "first successful capture"
+        // moment is now first successful flush.
+        if (!owned.bound && runtime != nullptr) {
+            runtime->update_texture_bindings(name.c_str(), owned.srv, owned.srv_srgb);
+            owned.bound = true;
+            bindings_published_.fetch_add(1, std::memory_order_relaxed);
+            const bool first_for_surface = (owned.copy_count == 1);
+            const std::string msg =
+                std::string("publishing: bound '") + name + "' to ReShade (" +
+                std::to_string(owned.src_width) + "x" +
+                std::to_string(owned.src_height) + ")";
+            if (first_for_surface) ::shadingway::logging::info(msg);
+            else                   ::shadingway::logging::debug(msg);
         }
     }
 }

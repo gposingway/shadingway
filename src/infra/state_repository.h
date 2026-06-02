@@ -123,6 +123,28 @@ public:
     void mutate_surface(const std::string& name,
                         const std::function<void(domain::Surface&)>& fn);
 
+    // ── Cache-validity keys (v0.30.39) ──
+    //
+    // Persisted as a top-level "cache_keys" block in shadingway-state.json
+    // alongside session/shaders/installed_signatures — NOT nested under
+    // any of those, because the keys describe invalidation policy that
+    // outlives any single aggregate's schema. The composition root
+    // compares each persisted signal against its current observation
+    // (game exe FileVersion, seed INI fingerprint, signature library
+    // fingerprint) at boot; on ANY mismatch, the shader cache is dropped.
+    //
+    // Composite key resists FFXIV's static "1.0.0.0" file_version
+    // (broken for FFXIV) by also watching the seed INI and the
+    // signature library — both of which DO change when a content
+    // patch lands and a modder ships updated seeds or training output.
+    struct CacheKeys {
+        std::string file_version;     // PE FileVersion of host exe
+        std::string seed_ini_hash;    // SHA-256 of seed INI bytes
+        std::string library_hash;     // SHA-256 of canonical signature library
+    };
+    CacheKeys cache_keys() const;
+    void mutate_cache_keys(const std::function<void(CacheKeys&)>& fn);
+
 private:
     mutable std::mutex                            mutex_;
     domain::Configuration                         configuration_;
@@ -130,6 +152,7 @@ private:
     std::unordered_map<std::string, domain::Shader>  shaders_;     // keyed by hex(sha256)
     std::unordered_map<std::string, domain::Surface> surfaces_;    // keyed by name
     std::vector<infra::GroupSignature>            persisted_signatures_;
+    CacheKeys                                     cache_keys_;
 
     static std::string sha_key(const pipeline::Sha256Digest& sha);
 };

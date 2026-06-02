@@ -41,7 +41,7 @@ namespace shadingway::ui {
 
 namespace {
 
-constexpr const char* kVersion = "0.30.38.0";
+constexpr const char* kVersion = "0.30.39.0";
 
 // Palette mirrors v0.22's overlay_style + tweaks. Master toggle uses
 // red/green; everything else uses green/amber/dim for status.
@@ -134,13 +134,21 @@ const ImVec4& activity_color(domain::Activity a) {
     return kDim;
 }
 
-// Status dot — small bullet glyph in the requested color, on the
-// SAME line as whatever follows. Mirrors v0.22's per-buffer indicator.
+// Status dot — small filled circle in the requested color, on the
+// SAME line as whatever follows. v0.30.39: drawn via ImDrawList
+// instead of a U+2022 bullet glyph because ReShade's font config
+// can replace the default ImGui font with one that lacks the
+// codepoint (renders as `?` placeholder). Drawing a circle keeps
+// the indicator font-independent.
 void status_dot(const ImVec4& color) {
-    // Bullet character (U+2022, encoded as UTF-8 three bytes). ImGui's
-    // default font ships it; if a custom font is loaded that lacks it
-    // we get a tofu but the layout still works.
-    ImGui::TextColored(color, "\xE2\x80\xA2");
+    const float line_height = ImGui::GetTextLineHeight();
+    const float radius      = line_height * 0.28f;
+    const ImVec2 cursor     = ImGui::GetCursorScreenPos();
+    const ImVec2 center{cursor.x + radius, cursor.y + line_height * 0.5f};
+    ImGui::GetWindowDrawList()->AddCircleFilled(
+        center, radius, ImGui::GetColorU32(color));
+    // Reserve layout space + nudge horizontal cursor past the dot.
+    ImGui::Dummy(ImVec2(radius * 2.0f + 4.0f, line_height));
     ImGui::SameLine();
 }
 

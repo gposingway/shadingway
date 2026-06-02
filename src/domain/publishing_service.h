@@ -111,6 +111,22 @@ public:
     // (single virtual call). Called once per present from reshade_bridge.
     void refresh_backbuffer_size();
 
+    // v0.30.39: flush all pending captures recorded during this frame's
+    // observe_draw events. Hooked at reshade_begin_effects so the
+    // copies land BEFORE ReShade samples our SRVs for effect rendering.
+    // Issues exactly ONE copy_resource per semantic that recorded a
+    // pending source this frame, validates the source resource is
+    // still alive and shape-matches, and publishes the binding on
+    // first successful flush. cmd_list comes from the event payload.
+    //
+    // NOTE: FFXIV is DX11-only — copy_resource has implicit barriers
+    // and tolerates source resources in render_target or shader_resource
+    // states. If Shadingway is ever ported to DX12/Vulkan, wrap with
+    // explicit barrier(...) transitions for both source (→copy_source
+    // → restore) and dest (→copy_dest → shader_resource).
+    void flush_deferred_captures(reshade::api::command_list* cmd_list,
+                                  uint64_t flushing_frame);
+
     // Read accessors for the cached swap-chain state. Dimensions and
     // format stay around as informational diagnostics; the load-
     // bearing gate for UiBypassService is is_back_buffer(handle) —
@@ -267,6 +283,17 @@ private:
         // that locked itself to a non-canonical format on first hit.
         uint64_t                    skipped_shape_mismatch = 0;
         std::string                 last_error;
+        // v0.30.39: deferred capture — observe_draw RECORDS the latest
+        // qualifying source resource for this frame instead of calling
+        // copy_resource immediately. flush_deferred_captures() (hooked
+        // at reshade_begin_effects) does ONE copy_resource per semantic
+        // per frame using the most recently recorded source. Drops GPU
+        // bandwidth from ~252 copies/frame to ~4 at 4K (FFXIV's
+        // DecalNormals 5-RT pass fires ~63 times/frame). Last-wins
+        // matches v0.30.32+ visual qualification which ran under the
+        // every-draw-overwrites regime.
+        reshade::api::resource      pending_source {0};
+        uint64_t                    pending_frame  = 0;
     };
 
     // Ensure owned-texture matches source shape; allocate/realloc as

@@ -49,6 +49,13 @@ struct SeedLoadResult {
     // Every path the loader checked, in order. Useful for diagnosing
     // "why did nothing load?" without alt-tabbing to the log file.
     std::vector<std::filesystem::path>          attempted_paths;
+    // v0.30.39: deterministic fingerprint of the parsed maps — hex
+    // SHA-256 over a canonical (sort by crc32, group_name) form.
+    // Used as a cache-validity signal: when this changes between
+    // launches, the modder shipped a new seed INI (typically alongside
+    // a content patch) and the persisted shader classifications may
+    // be stale. Empty when source == None.
+    std::string                                 fingerprint;
 };
 
 const char* seed_source_name(SeedLoadResult::Source s);

@@ -69,6 +69,10 @@ void wire_classification_service() {
         seed.source_path,
         seed.warnings,
         seed.attempted_paths);
+    // v0.30.39: surface the seed fingerprint to ClassificationService
+    // BEFORE moving the maps out of `seed` — used by the cache-validity
+    // gate at boot to detect "new seed INI" → "drop cached shaders".
+    cs.set_seed_fingerprint(std::move(seed.fingerprint));
     cs.set_seed_pixel(std::move(seed.pixel_hashes));
     cs.set_seed_compute(std::move(seed.compute_hashes));
     shadingway::logging::info(
@@ -179,42 +183,13 @@ void on_addon_load() {
     // Apply Configuration.debug_logging now so subsequent boot logs honour it.
     shadingway::composition::apply_debug_logging();
 
-    // ── Game-version cache validity (v0.30.36) ──
-    //
-    // Read the running game exe's PE FileVersion; compare against the
-    // persisted GameTarget.file_version. If they differ AND the
-    // persisted side is non-empty, the cached shaders_ table was
-    // built against a different game build and is presumed stale —
-    // drop it so on_init_pipeline classifies fresh. If they match,
-    // the cache is authoritative: on_init_pipeline will short-circuit
-    // the worker for every persisted shader on launch.
-    //
-    // Empty persisted file_version (first-ever launch or v0.30.35-
-    // and-earlier state file) is treated as "no signal, keep what's
-    // there" — re-classification still runs, but at least we avoid a
-    // gratuitous wipe on the upgrade boot.
+    // Read the running game exe target info up-front. file_version is
+    // one signal feeding the composite cache-validity gate below; the
+    // other two (seed_ini_hash, library_hash) need wire_classification_
+    // service to run first, so the gate itself lives further down.
     {
         const auto host_target =
             shadingway::infra::read_host_game_target();
-        const auto persisted_version =
-            shadingway::infra::state_repository().session().target().file_version;
-
-        if (!persisted_version.empty() &&
-            !host_target.file_version.empty() &&
-            persisted_version != host_target.file_version) {
-            shadingway::logging::info(
-                "game version changed (" + persisted_version + " → " +
-                host_target.file_version + ") — dropping " +
-                std::to_string(shadingway::infra::state_repository().shader_count()) +
-                " cached shader classification(s)");
-            shadingway::infra::state_repository().clear_shaders();
-        } else if (!host_target.file_version.empty()) {
-            shadingway::logging::info(
-                "game version " + host_target.file_version +
-                " — " + std::to_string(shadingway::infra::state_repository().shader_count()) +
-                " cached shader classification(s) available");
-        }
-
         shadingway::infra::state_repository().mutate_session(
             [&host_target](shadingway::domain::Session& s) {
                 s.set_target(host_target);
@@ -226,6 +201,78 @@ void on_addon_load() {
     shadingway::composition::apply_enabled();
 
     shadingway::composition::wire_classification_service();
+
+    // ── Composite cache-validity gate (v0.30.39) ──
+    //
+    // v0.30.36's file_version-only gate was structurally a no-op
+    // against FFXIV (the host exe has no meaningful PE FileVersion;
+    // it ships as "1.0.0.0" forever). We now compare three signals:
+    //
+    //   file_version  — host PE FileVersion (works on games that
+    //                   actually populate it; quiet on FFXIV)
+    //   seed_ini_hash — SHA-256 of the seed table that classification
+    //                   loaded this boot (modders typically ship new
+    //                   seeds alongside content patches)
+    //   library_hash  — SHA-256 of the active Layer-2 signature library
+    //                   (changes when builtins evolve OR when prior
+    //                   training_run installed a new signature)
+    //
+    // If ANY non-empty persisted signal differs from its current
+    // observation, the persisted shader cache is presumed stale and
+    // is dropped — on_init_pipeline then re-analyzes everything as
+    // shaders arrive. When a signal is empty in `current` (e.g. no
+    // seed INI on disk for one boot) we carry the persisted value
+    // forward so a transient absence doesn't destroy a working
+    // invalidation key.
+    {
+        const auto& cs = shadingway::domain::classification_service();
+        shadingway::infra::StateRepository::CacheKeys current{
+            shadingway::infra::state_repository().session().target().file_version,
+            cs.seed_fingerprint(),
+            cs.library_fingerprint(),
+        };
+        const auto persisted =
+            shadingway::infra::state_repository().cache_keys();
+
+        // Carry-forward: empty current signals don't get to clobber
+        // non-empty persisted ones.
+        if (current.file_version.empty())  current.file_version  = persisted.file_version;
+        if (current.seed_ini_hash.empty()) current.seed_ini_hash = persisted.seed_ini_hash;
+        if (current.library_hash.empty())  current.library_hash  = persisted.library_hash;
+
+        const bool fv_changed   = !persisted.file_version.empty()  &&
+                                  persisted.file_version  != current.file_version;
+        const bool seed_changed = !persisted.seed_ini_hash.empty() &&
+                                  persisted.seed_ini_hash != current.seed_ini_hash;
+        const bool lib_changed  = !persisted.library_hash.empty()  &&
+                                  persisted.library_hash  != current.library_hash;
+
+        if (fv_changed || seed_changed || lib_changed) {
+            std::string reasons;
+            if (fv_changed)   reasons += "file_version ";
+            if (seed_changed) reasons += "seed_ini ";
+            if (lib_changed)  reasons += "library ";
+            shadingway::logging::info(
+                "cache invalidated (" + reasons + "changed) — dropping " +
+                std::to_string(shadingway::infra::state_repository().shader_count()) +
+                " cached shader classification(s)");
+            shadingway::infra::state_repository().clear_shaders();
+        } else if (!current.file_version.empty() || !current.seed_ini_hash.empty() ||
+                   !current.library_hash.empty()) {
+            shadingway::logging::info(
+                "cache validity intact — " +
+                std::to_string(shadingway::infra::state_repository().shader_count()) +
+                " cached shader classification(s) available");
+        }
+
+        // Persist current keys so the next boot has the values to
+        // compare against. mutate_cache_keys takes the repo mutex.
+        shadingway::infra::state_repository().mutate_cache_keys(
+            [&current](shadingway::infra::StateRepository::CacheKeys& k) {
+                k = current;
+            });
+    }
+
     shadingway::composition::apply_publishing_mode();
     shadingway::composition::apply_ui_bypass();
 

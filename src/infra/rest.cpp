@@ -6,13 +6,16 @@
 
 #include "addon_paths.h"
 #include "logging.h"
+#include "sha256.h"
 #include "state_repository.h"
 
+#include <algorithm>
 #include <filesystem>
 #include <fstream>
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace shadingway::infra {
 
@@ -89,6 +92,38 @@ std::optional<domain::ShaderGroup> resolve_group_by_name(std::string_view name) 
     return std::nullopt;
 }
 
+// v0.30.39: deterministic fingerprint of a seed table — hex SHA-256
+// over a canonical text form. Sort by crc32 so reordering inside the
+// INI doesn't change the hash. group_name() is the canonical string;
+// renaming a group is intentionally a breaking change (it invalidates
+// every user's cached classifications because the persisted "group"
+// value is also stored as a string).
+std::string fingerprint_seed_maps(
+    const std::unordered_map<uint32_t, domain::ShaderGroup>& pixel,
+    const std::unordered_map<uint32_t, domain::ShaderGroup>& compute) {
+    if (pixel.empty() && compute.empty()) return {};
+    auto emit_sorted = [](const std::unordered_map<uint32_t, domain::ShaderGroup>& m,
+                          const char* tag, std::string& buf) {
+        std::vector<std::pair<uint32_t, domain::ShaderGroup>> sorted(m.begin(), m.end());
+        std::sort(sorted.begin(), sorted.end(),
+            [](const auto& a, const auto& b) { return a.first < b.first; });
+        for (const auto& [crc, group] : sorted) {
+            buf += tag;
+            buf += '=';
+            buf += std::to_string(crc);
+            buf += ':';
+            buf += domain::group_name(group);
+            buf += '\n';
+        }
+    };
+    std::string canonical;
+    canonical.reserve((pixel.size() + compute.size()) * 24);
+    emit_sorted(pixel,   "p", canonical);
+    emit_sorted(compute, "c", canonical);
+    return pipeline::to_hex(pipeline::sha256(
+        reinterpret_cast<const uint8_t*>(canonical.data()), canonical.size()));
+}
+
 void parse_rest_ini_stream(std::istream& in, SeedLoadResult& out) {
     std::unordered_map<int, domain::ShaderGroup>      group_id_by_number;
     std::unordered_map<int, std::vector<uint32_t>>    pixel_lists;
@@ -150,6 +185,7 @@ SeedLoadResult parse_rest_ini(const std::filesystem::path& path,
         return out;
     }
     parse_rest_ini_stream(in, out);
+    out.fingerprint = fingerprint_seed_maps(out.pixel_hashes, out.compute_hashes);
     return out;
 }
 
@@ -211,6 +247,7 @@ SeedLoadResult parse_seed_text(const std::string& ini_text,
     out.source = source;
     std::istringstream in(ini_text);
     parse_rest_ini_stream(in, out);
+    out.fingerprint = fingerprint_seed_maps(out.pixel_hashes, out.compute_hashes);
     return out;
 }
 

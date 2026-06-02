@@ -82,8 +82,13 @@ public:
             activity_ = Activity::Discovering;
     }
     void promote_to_steady() {
-        if (activity_ == Activity::Discovering)
+        if (activity_ == Activity::Discovering) {
             activity_ = Activity::Steady;
+            // Clear so the overlay shows "Last demotion: <reason>" ONLY
+            // when currently Discovering-because-demoted. Otherwise the
+            // string lingers indefinitely as a stale fact.
+            last_demotion_reason_.clear();
+        }
     }
     void demote_to_discovering(const std::string& reason) {
         if (activity_ == Activity::Steady) {
