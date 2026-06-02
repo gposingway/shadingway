@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <Project DefaultTargets="Build" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
   <PropertyGroup>
-    <Version>0.30.35.0</Version>
+    <Version>0.30.36.0</Version>
   </PropertyGroup>
   <PropertyGroup>
     <TargetName>shadingway</TargetName>
@@ -190,6 +190,7 @@
     <ClInclude Include="src\infra\addon_paths.h" />
     <ClInclude Include="src\infra\dxbc.h" />
     <ClInclude Include="src\infra\dxbc_rdef.h" />
+    <ClInclude Include="src\infra\game_target.h" />
     <ClInclude Include="src\infra\logging.h" />
     <ClInclude Include="src\infra\observe.h" />
     <ClInclude Include="src\infra\reshade_bridge.h" />
@@ -221,6 +222,7 @@
     <ClCompile Include="src\infra\addon_paths.cpp" />
     <ClCompile Include="src\infra\dxbc.cpp" />
     <ClCompile Include="src\infra\dxbc_rdef.cpp" />
+    <ClCompile Include="src\infra\game_target.cpp" />
     <ClCompile Include="src\infra\logging.cpp" />
     <ClCompile Include="src\infra\observe.cpp" />
     <ClCompile Include="src\infra\reshade_bridge.cpp" />

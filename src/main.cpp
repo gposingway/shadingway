@@ -21,6 +21,7 @@
 #include "domain/session.h"
 #include "domain/ui_bypass_service.h"
 #include "infra/addon_paths.h"
+#include "infra/game_target.h"
 #include "infra/logging.h"
 #include "infra/reshade_bridge.h"
 #include "infra/rest.h"
@@ -177,6 +178,48 @@ void on_addon_load() {
 
     // Apply Configuration.debug_logging now so subsequent boot logs honour it.
     shadingway::composition::apply_debug_logging();
+
+    // ── Game-version cache validity (v0.30.36) ──
+    //
+    // Read the running game exe's PE FileVersion; compare against the
+    // persisted GameTarget.file_version. If they differ AND the
+    // persisted side is non-empty, the cached shaders_ table was
+    // built against a different game build and is presumed stale —
+    // drop it so on_init_pipeline classifies fresh. If they match,
+    // the cache is authoritative: on_init_pipeline will short-circuit
+    // the worker for every persisted shader on launch.
+    //
+    // Empty persisted file_version (first-ever launch or v0.30.35-
+    // and-earlier state file) is treated as "no signal, keep what's
+    // there" — re-classification still runs, but at least we avoid a
+    // gratuitous wipe on the upgrade boot.
+    {
+        const auto host_target =
+            shadingway::infra::read_host_game_target();
+        const auto persisted_version =
+            shadingway::infra::state_repository().session().target().file_version;
+
+        if (!persisted_version.empty() &&
+            !host_target.file_version.empty() &&
+            persisted_version != host_target.file_version) {
+            shadingway::logging::info(
+                "game version changed (" + persisted_version + " → " +
+                host_target.file_version + ") — dropping " +
+                std::to_string(shadingway::infra::state_repository().shader_count()) +
+                " cached shader classification(s)");
+            shadingway::infra::state_repository().clear_shaders();
+        } else if (!host_target.file_version.empty()) {
+            shadingway::logging::info(
+                "game version " + host_target.file_version +
+                " — " + std::to_string(shadingway::infra::state_repository().shader_count()) +
+                " cached shader classification(s) available");
+        }
+
+        shadingway::infra::state_repository().mutate_session(
+            [&host_target](shadingway::domain::Session& s) {
+                s.set_target(host_target);
+            });
+    }
 
     // Sync the master enable flag to its persisted value so a session
     // that ended disabled stays disabled across launches.

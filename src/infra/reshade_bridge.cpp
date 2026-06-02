@@ -262,10 +262,22 @@ void worker_loop() {
         const auto classification =
             ::shadingway::domain::classification_service().classify(job.id, features);
 
-        // Commit to repository.
+        // Commit to repository. v0.30.36: preserve Manual provenance
+        // across re-runs — a user override persisted via
+        // PUT /api/v1/shaders/{sha}/group must survive worker
+        // re-classification (and survive the cache miss path that
+        // brought us here on a cleared-cache boot). Features are
+        // always refreshed; only the classification verdict is
+        // conditional.
+        domain::ShaderGroup committed_group = classification.group;
         state_repository().create_or_update_shader(job.id, [&](domain::Shader& s) {
             s.set_features(features);
-            s.set_classification(classification);
+            if (s.classification().provenance ==
+                domain::ClassificationProvenance::Manual) {
+                committed_group = s.classification().group;
+            } else {
+                s.set_classification(classification);
+            }
             // Don't keep the raw bytecode by default — drop unless we
             // need it for re-parse. For now we drop; future training
             // cycles can re-request if needed (the state file persists
@@ -274,7 +286,7 @@ void worker_loop() {
 
         // Push the group out to the per-pipeline cache so observe_draw
         // sees the classification without a repository round-trip.
-        publish_pipeline_classification(job.id, classification.group);
+        publish_pipeline_classification(job.id, committed_group);
 
         // Light rate-limit: yield between items so we don't burn through
         // every freshly-captured shader in a single tight loop. ~1ms is
@@ -328,10 +340,33 @@ void on_init_pipeline(reshade::api::device* /*dev*/,
         // the worker completes (initially defaults to None/0).
         register_pipeline(pipeline_handle.handle, id);
 
-        AnalysisJob job;
-        job.id = id;
-        job.bytecode.assign(bytes, bytes + sd->code_size);
-        enqueue(std::move(job));
+        // ── Cache fast-path (v0.30.36) ────────────────────────────────
+        //
+        // If the persisted shader table already knows this SHA AND
+        // the prior classification yielded a non-None group, publish
+        // the cached group straight into PipelineEntry and skip the
+        // worker entirely — no DXBC parse, no RDEF parse, no
+        // classification pass, no bytecode copy into AnalysisJob.
+        //
+        // Cache validity is enforced upstream: main.cpp's
+        // on_addon_load drops shaders_ when the game exe's
+        // FileVersion changes, so a non-empty hit here is presumed
+        // structurally identical to last launch.
+        //
+        // None-classified shaders are NOT cached — re-classified
+        // every launch so newly-installed Layer-2 signatures
+        // (from /training/run) can promote them.
+        if (const auto cached =
+                ::shadingway::infra::state_repository().find_shader_by_sha(id.sha256);
+            cached.has_value() &&
+            cached->classification().group != domain::ShaderGroup::None) {
+            publish_pipeline_classification(id, cached->classification().group);
+        } else {
+            AnalysisJob job;
+            job.id = id;
+            job.bytecode.assign(bytes, bytes + sd->code_size);
+            enqueue(std::move(job));
+        }
 
         ::shadingway::infra::state_repository().mutate_session(
             [](domain::Session& s) { s.note_pipeline(); });
